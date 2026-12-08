@@ -771,7 +771,14 @@ document.addEventListener('DOMContentLoaded', async () => {
         const matchedStarredCount = matchedPairs.filter(p => p.isStarred).length + passThroughFiles.filter(f => f.isStarred).length;
         const srcLabel = starredListSource ? `<strong>${starredListSource}</strong>: ` : '';
         if (hasFiles) {
-          starredBarText.innerHTML = `${srcLabel}${starredStems.size} listed • <strong>${matchedStarredCount}</strong> matched for <code>_starred</code> rename`;
+          const presentStems = new Set();
+          for (const p of matchedPairs) presentStems.add(normalizeStarredStem(p.stem));
+          for (const f of passThroughFiles) presentStems.add(normalizeStarredStem(f.relativePath));
+          const missingStems = [...starredStems].filter(s => !presentStems.has(s));
+          const missingNote = missingStems.length > 0
+            ? ` <span style="color: var(--text-muted);">(${missingStems.length} not in loaded files: ${missingStems.slice(0, 5).join(', ')}${missingStems.length > 5 ? ', …' : ''})</span>`
+            : '';
+          starredBarText.innerHTML = `${srcLabel}${starredStems.size} listed • <strong>${matchedStarredCount}</strong> matched for <code>_starred</code> rename${missingNote}`;
         } else {
           starredBarText.innerHTML = `${srcLabel}${starredStems.size} image names ready — drop your photo folder to match & append <code>_starred</code>`;
         }
