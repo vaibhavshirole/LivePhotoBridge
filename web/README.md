@@ -9,6 +9,7 @@ A fast, zero-cloud web application for transforming Apple Live Photo pairs (`.HE
 - **100% Client-Side In-Browser Muxing**: Fast, privacy-first conversion. Photos never upload to an external cloud.
 - **Brainless Folder Ingestion**: Drop an entire camera roll folder. Live Photos are upgraded to Google Motion Photos; all other photos (PNG, JPEG), videos, and files are bundled alongside seamlessly.
 - **Automatic Live Photo Pairing**: Automatically detects and pairs matching photo and video streams, even across deep subfolders.
+- **Starred / Favorites List Support**: Click **⭐ Add Starred List** (or drop `starred_photos.json` right alongside your folder) to automatically append `_starred` to matching filenames and inject Favorite XMP tags for easy batch-starring in Google Photos.
 - **Real-Time Progress Bar**: Smooth percentage tracking with live step descriptions for each photo and bundled asset.
 - **Pixel-Ready ZIP Export**: Download a single `.zip` containing your complete library ready to drop onto a Google Pixel or upload to Google Photos.
 - **Mobile QR Code Sharing**: Scan the on-screen QR code with your phone camera to download the entire package directly to your phone over local Wi-Fi.

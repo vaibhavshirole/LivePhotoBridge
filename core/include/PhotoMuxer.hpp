@@ -9,6 +9,7 @@
 #include <vector>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace livephotobridge {
 
@@ -46,9 +47,17 @@ public:
     static bool appendBinaryFile(const std::string& targetPath, const std::string& sourceToAppend);
     static std::string getDatePart(const std::string& createDate);
 
+    // Starred list helpers (supports JSON {"starred": [...]}, JSON array [...], and newline/CSV text)
+    static std::string normalizeStarredStem(const std::string& rawEntry);
+    static std::unordered_set<std::string> parseStarredListContent(const std::string& content);
+    static std::unordered_set<std::string> loadStarredListFile(const std::string& filePath, std::string* errorOut = nullptr);
+    static std::string applyStarredStem(const std::string& stem);
+    static std::string applyStarredFilename(const std::string& filename);
+
 private:
     PipelineResult processDirectory(const PipelineOptions& options);
     PipelineResult processIndividualFiles(const PipelineOptions& options);
+    std::unordered_set<std::string> resolveStarredSet(const PipelineOptions& options, PipelineResult& result);
 
     void emitProgress(const std::string& msg, float percentage);
     void emitLog(const std::string& msg);

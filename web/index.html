@@ -77,13 +77,27 @@
           </svg>
         </div>
         <div class="dropzone-title">Drop your demuxed folder here</div>
-        <div class="dropzone-desc">Drop your LivePhotoBridge folder or select files. Live Photos will remux into Motion Photos and all other media (PNGs, videos) will be preserved.</div>
+        <div class="dropzone-desc">Drop your LivePhotoBridge folder (and optional starred list) or select files. Live Photos will remux into Motion Photos and all other media will be preserved.</div>
         <div class="dropzone-actions">
           <button type="button" class="dropzone-btn" id="selectFilesBtn">Select Files</button>
           <button type="button" class="dropzone-btn" id="selectFolderBtn">Select Folder</button>
+          <button type="button" class="dropzone-btn starred-btn" id="selectStarredBtn">⭐ Add Starred List</button>
         </div>
-        <input type="file" id="fileInput" multiple accept="image/*,video/*,.heic,.heif,.mov">
+        <input type="file" id="fileInput" multiple accept="image/*,video/*,.heic,.heif,.mov,.json,.txt,.csv">
         <input type="file" id="folderInput" webkitdirectory directory multiple>
+        <input type="file" id="starredInput" accept=".json,.txt,.csv,application/json,text/plain">
+      </div>
+
+      <!-- Starred List Status Bar -->
+      <div class="starred-bar" id="starredBar">
+        <div class="starred-bar-info">
+          <span class="starred-bar-badge">⭐ Starred List</span>
+          <span id="starredBarText">0 photos listed</span>
+        </div>
+        <div class="starred-bar-actions">
+          <button type="button" class="dropzone-btn" id="changeStarredBtn">Replace</button>
+          <button type="button" class="dropzone-btn" id="clearStarredBtn">Remove</button>
+        </div>
       </div>
 
       <!-- Detection Stats Bar -->
@@ -91,6 +105,7 @@
         <div class="stat-pills">
           <div class="stat-pill">Live Photos: <strong id="livePhotoCount">0</strong></div>
           <div class="stat-pill">Other Media: <strong id="otherMediaCount">0</strong></div>
+          <div class="stat-pill starred" id="starredStatPill" style="display: none;">⭐ Starred: <strong id="starredCount">0</strong></div>
           <div class="stat-pill matched">Total for Pixel: <strong id="totalCount">0</strong></div>
         </div>
         <button type="button" class="dropzone-btn" id="clearBtn">Clear All</button>
@@ -196,6 +211,6 @@
     </footer> -->
   </div>
 
-  <script src="app.js?v=3.9"></script>
+  <script src="app.js?v=4.0"></script>
 </body>
 </html>

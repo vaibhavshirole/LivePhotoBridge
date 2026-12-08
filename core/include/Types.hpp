@@ -70,6 +70,8 @@ struct PipelineOptions {
     std::string singlePhoto;
     std::string singleVideo;
     std::string outputDir;
+    std::string starredListPath;
+    std::vector<std::string> starredNames;
     bool recurse = false;
     bool convertHeicToJpg = false;
     bool deleteOriginals = false;
@@ -86,6 +88,7 @@ struct PipelineResult {
     size_t unmatchedPhotosMoved = 0;
     size_t unmatchedVideosMoved = 0;
     size_t passThroughMediaCopied = 0;
+    size_t starredCount = 0;
     double totalTimeMs = 0.0;
     std::vector<std::string> outputFiles;
     std::vector<std::string> errors;

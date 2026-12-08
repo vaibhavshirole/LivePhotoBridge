@@ -1,11 +1,13 @@
 #include "PhotoMuxer.hpp"
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <regex>
 #include <algorithm>
 #include <chrono>
 #include <iostream>
 #include <unordered_set>
+#include <nlohmann/json.hpp>
 
 namespace fs = std::filesystem;
 
@@ -83,6 +85,185 @@ std::string PhotoMuxer::getDatePart(const std::string& createDate) {
         return createDate.substr(0, spacePos);
     }
     return createDate;
+}
+
+std::string PhotoMuxer::normalizeStarredStem(const std::string& rawEntry) {
+    auto trim = [](std::string s) {
+        const char* ws = " \t\r\n\"'";
+        size_t first = s.find_first_not_of(ws);
+        if (first == std::string::npos) return std::string{};
+        size_t last = s.find_last_not_of(ws);
+        return s.substr(first, last - first + 1);
+    };
+
+    std::string s = trim(rawEntry);
+    if (s.empty()) return "";
+
+    // Strip any directory prefix (/ or \)
+    size_t slashPos = s.find_last_of("/\\");
+    if (slashPos != std::string::npos) {
+        s = s.substr(slashPos + 1);
+    }
+
+    // Strip extension if it is a recognized media extension
+    size_t dotPos = s.find_last_of('.');
+    if (dotPos != std::string::npos && dotPos > 0) {
+        std::string extLower = s.substr(dotPos + 1);
+        std::transform(extLower.begin(), extLower.end(), extLower.begin(), ::tolower);
+        if (isSupportedMediaExtension(extLower)) {
+            s = s.substr(0, dotPos);
+        }
+    }
+
+    // Strip trailing .MP or _MP (case-insensitive)
+    if (s.size() > 3) {
+        std::string tail3 = s.substr(s.size() - 3);
+        std::transform(tail3.begin(), tail3.end(), tail3.begin(), ::toupper);
+        if (tail3 == ".MP" || tail3 == "_MP") {
+            s = s.substr(0, s.size() - 3);
+        }
+    }
+
+    // Strip trailing _starred suffix(es) (case-insensitive)
+    while (s.size() > 8) {
+        std::string tail8 = s.substr(s.size() - 8);
+        std::transform(tail8.begin(), tail8.end(), tail8.begin(), ::toupper);
+        if (tail8 == "_STARRED") {
+            s = s.substr(0, s.size() - 8);
+        } else {
+            break;
+        }
+    }
+
+    s = trim(s);
+    std::transform(s.begin(), s.end(), s.begin(), ::toupper);
+    return s;
+}
+
+std::unordered_set<std::string> PhotoMuxer::parseStarredListContent(const std::string& content) {
+    std::unordered_set<std::string> result;
+    if (content.empty()) return result;
+
+    std::string body = content;
+    // Strip UTF-8 BOM if present
+    if (body.size() >= 3 &&
+        static_cast<unsigned char>(body[0]) == 0xEF &&
+        static_cast<unsigned char>(body[1]) == 0xBB &&
+        static_cast<unsigned char>(body[2]) == 0xBF) {
+        body = body.substr(3);
+    }
+
+    size_t firstNonWs = body.find_first_not_of(" \t\r\n");
+    if (firstNonWs == std::string::npos) return result;
+
+    char firstChar = body[firstNonWs];
+    if (firstChar == '{' || firstChar == '[') {
+        auto j = nlohmann::json::parse(body.substr(firstNonWs), nullptr, false);
+        if (!j.is_discarded()) {
+            auto collectArray = [&](const nlohmann::json& arr) {
+                if (!arr.is_array()) return;
+                for (const auto& item : arr) {
+                    if (item.is_string()) {
+                        std::string norm = normalizeStarredStem(item.get<std::string>());
+                        if (!norm.empty()) result.insert(norm);
+                    }
+                }
+            };
+
+            if (j.is_array()) {
+                collectArray(j);
+            } else if (j.is_object()) {
+                for (const char* key : {"starred", "favorites", "photos", "images", "files", "items"}) {
+                    auto it = j.find(key);
+                    if (it != j.end() && it->is_array()) {
+                        collectArray(*it);
+                    }
+                }
+            }
+            return result;
+        }
+    }
+
+    // Fallback: newline or comma separated plain text (.txt / .csv)
+    std::istringstream stream(body);
+    std::string line;
+    while (std::getline(stream, line)) {
+        size_t start = line.find_first_not_of(" \t\r\n");
+        if (start == std::string::npos) continue;
+        if (line[start] == '#' || (start + 1 < line.size() && line[start] == '/' && line[start + 1] == '/')) {
+            continue;
+        }
+        std::istringstream lineStream(line);
+        std::string token;
+        while (std::getline(lineStream, token, ',')) {
+            std::string norm = normalizeStarredStem(token);
+            if (!norm.empty()) {
+                result.insert(norm);
+            }
+        }
+    }
+    return result;
+}
+
+std::unordered_set<std::string> PhotoMuxer::loadStarredListFile(const std::string& filePath, std::string* errorOut) {
+    std::ifstream in(filePath, std::ios::binary);
+    if (!in.is_open()) {
+        if (errorOut) {
+            *errorOut = "Could not open starred list file: " + filePath;
+        }
+        return {};
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return parseStarredListContent(ss.str());
+}
+
+std::string PhotoMuxer::applyStarredStem(const std::string& stem) {
+    std::string lower = stem;
+    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+    if (lower.find("_starred") != std::string::npos) {
+        return stem;
+    }
+    return stem + "_starred";
+}
+
+std::string PhotoMuxer::applyStarredFilename(const std::string& filename) {
+    fs::path p(filename);
+    std::string stem = p.stem().string();
+    std::string ext = p.extension().string();
+    if (stem.empty()) return filename;
+
+    if (stem.size() > 3) {
+        std::string tail3 = stem.substr(stem.size() - 3);
+        std::transform(tail3.begin(), tail3.end(), tail3.begin(), ::toupper);
+        if (tail3 == ".MP" || tail3 == "_MP") {
+            std::string innerStem = stem.substr(0, stem.size() - 3);
+            std::string mpSuffix = stem.substr(stem.size() - 3);
+            return applyStarredStem(innerStem) + mpSuffix + ext;
+        }
+    }
+    return applyStarredStem(stem) + ext;
+}
+
+std::unordered_set<std::string> PhotoMuxer::resolveStarredSet(const PipelineOptions& options, PipelineResult& result) {
+    std::unordered_set<std::string> starredSet;
+    if (!options.starredListPath.empty()) {
+        std::string err;
+        starredSet = loadStarredListFile(options.starredListPath, &err);
+        if (!err.empty()) {
+            result.errors.push_back(err);
+            emitLog(err);
+        } else {
+            emitLog("Loaded " + std::to_string(starredSet.size()) + " starred entries from " + options.starredListPath);
+        }
+    }
+    for (const auto& name : options.starredNames) {
+        std::string norm = normalizeStarredStem(name);
+        if (!norm.empty()) {
+            starredSet.insert(norm);
+        }
+    }
+    return starredSet;
 }
 
 FileItem PhotoMuxer::inspectFile(const std::string& pathStr) {
@@ -398,7 +579,8 @@ bool PhotoMuxer::muxPair(const LivePhotoPair& pair,
     fs::create_directories(outDirectory, ec);
 
     // Determine target format and filename
-    std::string baseName = pair.photo.stem + ".MP" + pair.photo.extension;
+    std::string outStem = pair.isStarred ? applyStarredStem(pair.photo.stem) : pair.photo.stem;
+    std::string baseName = outStem + ".MP" + pair.photo.extension;
     fs::path targetMotionPhoto = outDirectory / baseName;
     outPath = targetMotionPhoto.string();
 
@@ -406,11 +588,11 @@ bool PhotoMuxer::muxPair(const LivePhotoPair& pair,
 
     // Optional HEIC -> JPG conversion
     if (options.convertHeicToJpg && pair.photo.format == FileFormat::HEIC && m_converter) {
-        fs::path convertedPath = outDirectory / (pair.photo.stem + ".JPG");
+        fs::path convertedPath = outDirectory / (outStem + ".JPG");
         std::string res = m_converter->convertHeicToJpg(pair.photo.path, convertedPath.string());
         if (!res.empty()) {
             workingPhotoPath = res;
-            targetMotionPhoto = outDirectory / (pair.photo.stem + ".MP.JPG");
+            targetMotionPhoto = outDirectory / (outStem + ".MP.JPG");
             outPath = targetMotionPhoto.string();
         }
     }
@@ -478,11 +660,27 @@ PipelineResult PhotoMuxer::processDirectory(const PipelineOptions& options) {
     auto startTime = std::chrono::high_resolution_clock::now();
     PipelineResult result;
 
+    std::unordered_set<std::string> starredSet = resolveStarredSet(options, result);
+    if (!options.starredListPath.empty() && !result.errors.empty()) {
+        return result;
+    }
+
     emitProgress("Scanning directory for Live Photos...", 5.0f);
     std::vector<FileItem> files = scanDirectory(options.inputDir, options.recurse);
     if (files.empty()) {
         emitLog("No media files found in directory: " + options.inputDir);
         return result;
+    }
+
+    if (!starredSet.empty()) {
+        for (auto& f : files) {
+            if (!f.isStarred) {
+                std::string norm = normalizeStarredStem(f.filename);
+                if (!norm.empty() && starredSet.count(norm) > 0) {
+                    f.isStarred = true;
+                }
+            }
+        }
     }
 
     // Phase 1: Header metadata extraction (Sequential, low RAM)
@@ -517,6 +715,7 @@ PipelineResult PhotoMuxer::processDirectory(const PipelineOptions& options) {
     // Phase 2: Sequential Chunked Muxing (Low memory ceiling)
     size_t totalPairs = validPairs.size();
     size_t batchSize = (options.batchSize > 0) ? options.batchSize : 5;
+    std::unordered_set<std::string> muxedOutputPaths;
 
     for (size_t i = 0; i < totalPairs; i += batchSize) {
         size_t currentChunkEnd = std::min(i + batchSize, totalPairs);
@@ -528,7 +727,11 @@ PipelineResult PhotoMuxer::processDirectory(const PipelineOptions& options) {
             result.pairsProcessed++;
             if (success) {
                 result.pairsSucceeded++;
+                if (validPairs[j].isStarred) {
+                    result.starredCount++;
+                }
                 result.outputFiles.push_back(outPath);
+                muxedOutputPaths.insert(fs::absolute(outPath).string());
             } else {
                 result.errors.push_back("Failed to mux pair: " + validPairs[j].photo.filename);
             }
@@ -538,8 +741,9 @@ PipelineResult PhotoMuxer::processDirectory(const PipelineOptions& options) {
         }
     }
 
-    // Handle unmatched and pass-through files (move/copy to output if outputDir specified)
-    if (!options.outputDir.empty() && fs::absolute(options.outputDir) != fs::absolute(options.inputDir)) {
+    // Handle unmatched and pass-through files (move/copy to output if outputDir specified, or rename/copy starred items in-place)
+    bool hasDistinctOutputDir = !options.outputDir.empty() && fs::absolute(options.outputDir) != fs::absolute(options.inputDir);
+    if (hasDistinctOutputDir) {
         emitProgress("Processing pass-through and unmatched media...", 95.0f);
         fs::create_directories(options.outputDir);
 
@@ -547,17 +751,23 @@ PipelineResult PhotoMuxer::processDirectory(const PipelineOptions& options) {
             std::string srcPath = !item.photo.path.empty() ? item.photo.path :
                                   (!item.video.path.empty() ? item.video.path : item.media.path);
             if (!srcPath.empty() && fs::exists(srcPath)) {
+                std::string origFilename = fs::path(srcPath).filename().string();
+                std::string targetFilename = item.isStarred ? applyStarredFilename(origFilename) : origFilename;
                 fs::path dest;
                 if (options.recurse && !options.inputDir.empty()) {
                     std::error_code ec;
-                    fs::path rel = fs::relative(srcPath, options.inputDir, ec);
-                    if (!ec && !rel.empty()) {
-                        dest = fs::path(options.outputDir) / rel;
+                    fs::path relParent = fs::relative(fs::path(srcPath).parent_path(), options.inputDir, ec);
+                    if (!ec && !relParent.empty() && relParent != ".") {
+                        dest = fs::path(options.outputDir) / relParent / targetFilename;
                     } else {
-                        dest = fs::path(options.outputDir) / fs::path(srcPath).filename();
+                        dest = fs::path(options.outputDir) / targetFilename;
                     }
                 } else {
-                    dest = fs::path(options.outputDir) / fs::path(srcPath).filename();
+                    dest = fs::path(options.outputDir) / targetFilename;
+                }
+
+                if (muxedOutputPaths.count(fs::absolute(dest).string()) > 0) {
+                    continue; // Do not overwrite a freshly muxed Motion Photo with a pre-existing .MP copy
                 }
 
                 std::error_code ec;
@@ -571,9 +781,38 @@ PipelineResult PhotoMuxer::processDirectory(const PipelineOptions& options) {
                     if (!item.photo.path.empty()) result.unmatchedPhotosMoved++;
                     else if (!item.video.path.empty()) result.unmatchedVideosMoved++;
                     else result.passThroughMediaCopied++;
+                    if (item.isStarred) result.starredCount++;
                     result.outputFiles.push_back(dest.string());
                     emitLog("Preserved media file at: " + dest.string());
                 }
+            }
+        }
+    } else if (!starredSet.empty()) {
+        // In-place mode: ensure standalone starred media also receives the _starred suffix
+        for (const auto& item : unmatchedItems) {
+            if (!item.isStarred) continue;
+            std::string srcPath = !item.photo.path.empty() ? item.photo.path :
+                                  (!item.video.path.empty() ? item.video.path : item.media.path);
+            if (srcPath.empty() || !fs::exists(srcPath)) continue;
+
+            std::string origFilename = fs::path(srcPath).filename().string();
+            std::string targetFilename = applyStarredFilename(origFilename);
+            if (targetFilename == origFilename) {
+                result.starredCount++;
+                continue;
+            }
+
+            fs::path dest = fs::path(srcPath).parent_path() / targetFilename;
+            std::error_code ec;
+            if (options.deleteOriginals) {
+                fs::rename(srcPath, dest, ec);
+            } else {
+                fs::copy_file(srcPath, dest, fs::copy_options::overwrite_existing, ec);
+            }
+            if (!ec) {
+                result.starredCount++;
+                result.outputFiles.push_back(dest.string());
+                emitLog("Starred media saved at: " + dest.string());
             }
         }
     }
@@ -589,12 +828,26 @@ PipelineResult PhotoMuxer::processIndividualFiles(const PipelineOptions& options
     auto startTime = std::chrono::high_resolution_clock::now();
     PipelineResult result;
 
+    std::unordered_set<std::string> starredSet = resolveStarredSet(options, result);
+    if (!options.starredListPath.empty() && !result.errors.empty()) {
+        return result;
+    }
+
     FileItem photoItem = inspectFile(options.singlePhoto);
     FileItem videoItem = inspectFile(options.singleVideo);
 
     if (photoItem.type != FileType::Photo || videoItem.type != FileType::Video) {
         result.errors.push_back("Invalid single photo or video inputs provided.");
         return result;
+    }
+
+    if (!starredSet.empty()) {
+        if (!photoItem.isStarred && starredSet.count(normalizeStarredStem(photoItem.filename)) > 0) {
+            photoItem.isStarred = true;
+        }
+        if (!videoItem.isStarred && starredSet.count(normalizeStarredStem(videoItem.filename)) > 0) {
+            videoItem.isStarred = true;
+        }
     }
 
     emitProgress("Reading metadata for pair...", 20.0f);
@@ -619,6 +872,9 @@ PipelineResult PhotoMuxer::processIndividualFiles(const PipelineOptions& options
     if (muxPair(pair, outDir, options, outPath)) {
         result.pairsProcessed = 1;
         result.pairsSucceeded = 1;
+        if (pair.isStarred) {
+            result.starredCount = 1;
+        }
         result.outputFiles.push_back(outPath);
     } else {
         result.errors.push_back("Failed to mux individual files.");

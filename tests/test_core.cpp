@@ -1,8 +1,12 @@
 #include "PhotoMuxer.hpp"
 #include "JpegModifier.hpp"
 #include <cassert>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <vector>
+
+namespace fs = std::filesystem;
 
 using namespace livephotobridge;
 
@@ -184,6 +188,111 @@ void testPairMatcherStarredAndPassThrough() {
     std::cout << "  ✓ Passed" << std::endl;
 }
 
+void testStarredListParsingAndNormalization() {
+    std::cout << "[TEST] Starred list JSON/text parsing and filename renaming..." << std::endl;
+
+    assert(PhotoMuxer::normalizeStarredStem("IMG_5454") == "IMG_5454");
+    assert(PhotoMuxer::normalizeStarredStem("IMG_5454_starred") == "IMG_5454");
+    assert(PhotoMuxer::normalizeStarredStem("folder/img_5454_starred.HEIC") == "IMG_5454");
+    assert(PhotoMuxer::normalizeStarredStem("IMG_5454.MP.JPG") == "IMG_5454");
+
+    assert(PhotoMuxer::applyStarredStem("IMG_5454") == "IMG_5454_starred");
+    assert(PhotoMuxer::applyStarredStem("IMG_5454_starred") == "IMG_5454_starred");
+    assert(PhotoMuxer::applyStarredFilename("IMG_5454.HEIC") == "IMG_5454_starred.HEIC");
+    assert(PhotoMuxer::applyStarredFilename("IMG_5454_starred.HEIC") == "IMG_5454_starred.HEIC");
+    assert(PhotoMuxer::applyStarredFilename("IMG_5454.MP.HEIC") == "IMG_5454_starred.MP.HEIC");
+
+    // JSON object format {"starred": [...]}
+    auto jsonObjSet = PhotoMuxer::parseStarredListContent(R"({
+        "starred": ["IMG_5454", "IMG_6475_starred", "album/IMG_3009.HEIC"]
+    })");
+    assert(jsonObjSet.size() == 3);
+    assert(jsonObjSet.count("IMG_5454") == 1);
+    assert(jsonObjSet.count("IMG_6475") == 1);
+    assert(jsonObjSet.count("IMG_3009") == 1);
+
+    // JSON array format
+    auto jsonArrSet = PhotoMuxer::parseStarredListContent(R"(["img_1001", "IMG_1002.mov"])");
+    assert(jsonArrSet.size() == 2);
+    assert(jsonArrSet.count("IMG_1001") == 1);
+    assert(jsonArrSet.count("IMG_1002") == 1);
+
+    // Plain text / CSV fallback
+    auto txtSet = PhotoMuxer::parseStarredListContent("# Favorites\nIMG_5454_starred\nIMG_6475, IMG_6468.jpg\n");
+    assert(txtSet.size() == 3);
+    assert(txtSet.count("IMG_5454") == 1);
+    assert(txtSet.count("IMG_6475") == 1);
+    assert(txtSet.count("IMG_6468") == 1);
+
+    std::cout << "  ✓ Passed" << std::endl;
+}
+
+void testStarredListPipelineEndToEnd() {
+    std::cout << "[TEST] End-to-end pipeline with starred_photos.json..." << std::endl;
+
+    fs::path tempRoot = fs::temp_directory_path() / "livephotobridge_starred_test";
+    std::error_code ec;
+    fs::remove_all(tempRoot, ec);
+    fs::path inDir = tempRoot / "in";
+    fs::path outDir = tempRoot / "out";
+    fs::create_directories(inDir);
+    fs::create_directories(outDir);
+
+    auto writeBytes = [](const fs::path& p, const std::vector<uint8_t>& bytes) {
+        std::ofstream f(p, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    };
+
+    // Minimal valid JPEG + fake MOV bytes + PNG bytes
+    std::vector<uint8_t> minJpeg = { 0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xD9 };
+    std::vector<uint8_t> minMov = { 0x00, 0x00, 0x00, 0x08, 'f', 't', 'y', 'p' };
+    std::vector<uint8_t> minPng = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+
+    writeBytes(inDir / "IMG_5454.JPG", minJpeg);
+    writeBytes(inDir / "IMG_5454.MOV", minMov);
+    writeBytes(inDir / "IMG_1111.JPG", minJpeg);
+    writeBytes(inDir / "IMG_1111.MOV", minMov);
+    writeBytes(inDir / "IMG_6475.PNG", minPng);
+
+    fs::path starredJsonPath = tempRoot / "starred_photos.json";
+    {
+        std::ofstream sf(starredJsonPath);
+        sf << "{\n  \"starred\": [\"IMG_5454\", \"IMG_6475\"]\n}\n";
+    }
+
+    auto jpegMod = std::make_shared<JpegModifier>();
+    PhotoMuxer muxer(nullptr, jpegMod, nullptr);
+
+    PipelineOptions opts;
+    opts.inputDir = inDir.string();
+    opts.outputDir = outDir.string();
+    opts.starredListPath = starredJsonPath.string();
+
+    PipelineResult res = muxer.process(opts);
+    assert(res.errors.empty());
+    assert(res.pairsSucceeded == 2);
+    assert(res.passThroughMediaCopied == 1);
+    assert(res.starredCount == 2);
+
+    assert(fs::exists(outDir / "IMG_5454_starred.MP.JPG"));
+    assert(!fs::exists(outDir / "IMG_5454.MP.JPG"));
+    assert(fs::exists(outDir / "IMG_1111.MP.JPG"));
+    assert(fs::exists(outDir / "IMG_6475_starred.PNG"));
+
+    // Verify Favorite XMP tag was injected into starred Motion Photo only
+    auto readStr = [](const fs::path& p) {
+        std::ifstream f(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    };
+    std::string starredMpBytes = readStr(outDir / "IMG_5454_starred.MP.JPG");
+    std::string normalMpBytes = readStr(outDir / "IMG_1111.MP.JPG");
+    assert(starredMpBytes.find("<xmp:Label>Favorite</xmp:Label>") != std::string::npos);
+    assert(normalMpBytes.find("<xmp:Label>Favorite</xmp:Label>") == std::string::npos);
+
+    fs::remove_all(tempRoot, ec);
+    std::cout << "  ✓ Passed" << std::endl;
+}
+
 int main() {
     std::cout << "\n=== Running LivePhotoBridge Core Tests ===\n" << std::endl;
     testJpegModifierXmpConstruction();
@@ -193,6 +302,8 @@ int main() {
     testPairMatcherTier1Uuid();
     testPairMatcherTier2DateStemFallback();
     testPairMatcherStarredAndPassThrough();
+    testStarredListParsingAndNormalization();
+    testStarredListPipelineEndToEnd();
     std::cout << "\n=== ALL CORE TESTS PASSED! ===\n" << std::endl;
     return 0;
 }

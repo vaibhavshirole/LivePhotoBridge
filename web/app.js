@@ -91,12 +91,21 @@ document.addEventListener('DOMContentLoaded', async () => {
   const dropzone = document.getElementById('dropzone');
   const fileInput = document.getElementById('fileInput');
   const folderInput = document.getElementById('folderInput');
+  const starredInput = document.getElementById('starredInput');
   const selectFilesBtn = document.getElementById('selectFilesBtn');
   const selectFolderBtn = document.getElementById('selectFolderBtn');
+  const selectStarredBtn = document.getElementById('selectStarredBtn');
+
+  const starredBar = document.getElementById('starredBar');
+  const starredBarText = document.getElementById('starredBarText');
+  const changeStarredBtn = document.getElementById('changeStarredBtn');
+  const clearStarredBtn = document.getElementById('clearStarredBtn');
   
   const statsBar = document.getElementById('statsBar');
   const livePhotoCountEl = document.getElementById('livePhotoCount');
   const otherMediaCountEl = document.getElementById('otherMediaCount');
+  const starredStatPill = document.getElementById('starredStatPill');
+  const starredCountEl = document.getElementById('starredCount');
   const totalCountEl = document.getElementById('totalCount');
   const clearBtn = document.getElementById('clearBtn');
   
@@ -131,9 +140,11 @@ document.addEventListener('DOMContentLoaded', async () => {
   const previewTitle = document.getElementById('previewTitle');
 
   // State
-  let rawFiles = [];             // all incoming files
-  let matchedPairs = [];         // array of { dir, stem, photo: File, video: File, format: 'heic'|'jpeg', relativePhotoPath }
-  let passThroughFiles = [];     // array of { file: File, relativePath: string, type: 'image'|'video'|'other' }
+  let rawFiles = [];             // all incoming media files
+  let matchedPairs = [];         // array of { dir, stem, photo: File, video: File, format: 'heic'|'jpeg', isStarred, relativePhotoPath }
+  let passThroughFiles = [];     // array of { file: File, relativePath: string, format, label, isStarred }
+  let starredStems = new Set();  // normalized uppercase stems from starred list (.json / .txt / .csv)
+  let starredListSource = '';    // filename of loaded starred list
   let processedBlobs = [];       // array of { filename, blob, photoBlob, videoBlob }
   let finalZipBlob = null;
   let activeSenderPeer = null;
@@ -152,6 +163,37 @@ document.addEventListener('DOMContentLoaded', async () => {
     fileInput.click();
   });
 
+  if (selectStarredBtn && starredInput) {
+    selectStarredBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      starredInput.click();
+    });
+  }
+
+  if (changeStarredBtn && starredInput) {
+    changeStarredBtn.addEventListener('click', () => {
+      starredInput.click();
+    });
+  }
+
+  if (clearStarredBtn) {
+    clearStarredBtn.addEventListener('click', () => {
+      starredStems = new Set();
+      starredListSource = '';
+      recomputeMatches();
+    });
+  }
+
+  if (starredInput) {
+    starredInput.addEventListener('change', async (e) => {
+      if (e.target.files && e.target.files.length > 0) {
+        const file = e.target.files[0];
+        starredInput.value = '';
+        await loadStarredListFromFile(file, true);
+      }
+    });
+  }
+
   selectFolderBtn.addEventListener('click', async (e) => {
     e.stopPropagation();
     // Modern File System Access API (Chrome, Edge, Opera)
@@ -161,7 +203,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         const files = [];
         await readDirectoryHandle(dirHandle, files, dirHandle.name);
         if (files.length > 0) {
-          handleIncomingFiles(files);
+          await handleIncomingFiles(files);
           return;
         }
       } catch (err) {
@@ -228,26 +270,26 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
     }
 
-    handleIncomingFiles(files);
+    await handleIncomingFiles(files);
   });
 
-  fileInput.addEventListener('change', (e) => {
+  fileInput.addEventListener('change', async (e) => {
     if (e.target.files && e.target.files.length > 0) {
       const files = Array.from(e.target.files);
       for (const f of files) f.customRelativePath = f.name;
-      handleIncomingFiles(files);
       fileInput.value = '';
+      await handleIncomingFiles(files);
     }
   });
 
-  folderInput.addEventListener('change', (e) => {
+  folderInput.addEventListener('change', async (e) => {
     if (e.target.files && e.target.files.length > 0) {
       const files = Array.from(e.target.files);
       for (const f of files) {
         f.customRelativePath = f.webkitRelativePath || f.name;
       }
-      handleIncomingFiles(files);
       folderInput.value = '';
+      await handleIncomingFiles(files);
     }
   });
 
@@ -255,6 +297,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     rawFiles = [];
     matchedPairs = [];
     passThroughFiles = [];
+    starredStems = new Set();
+    starredListSource = '';
     processedBlobs = [];
     finalZipBlob = null;
     updateUI();
@@ -342,12 +386,195 @@ document.addEventListener('DOMContentLoaded', async () => {
     return upper.includes('.MP.') || upper.includes('_MP.');
   }
 
-  function handleIncomingFiles(newFiles) {
-    rawFiles.push(...newFiles);
+  function normalizeStarredStem(rawEntry) {
+    if (typeof rawEntry !== 'string') return '';
+    let s = rawEntry.trim().replace(/^["']+|["']+$/g, '').trim();
+    if (!s) return '';
 
+    // Strip directory prefix
+    const normSlash = s.replace(/\\/g, '/');
+    const lastSlash = normSlash.lastIndexOf('/');
+    if (lastSlash !== -1) {
+      s = normSlash.substring(lastSlash + 1);
+    }
+
+    // Strip known media extension if present
+    const lastDot = s.lastIndexOf('.');
+    if (lastDot > 0) {
+      const extCandidate = s.substring(lastDot + 1).toLowerCase();
+      if (isSupportedMedia(extCandidate)) {
+        s = s.substring(0, lastDot);
+      }
+    }
+
+    // Strip trailing .MP or _MP
+    if (s.length > 3) {
+      const tail3 = s.slice(-3).toUpperCase();
+      if (tail3 === '.MP' || tail3 === '_MP') {
+        s = s.slice(0, -3);
+      }
+    }
+
+    // Strip trailing _starred suffix(es)
+    while (s.length > 8 && s.slice(-8).toUpperCase() === '_STARRED') {
+      s = s.slice(0, -8);
+    }
+
+    return s.trim().toUpperCase();
+  }
+
+  function parseStarredListContent(text, strictJsonCheck = false) {
+    if (!text) return { matchedFormat: false, stems: [] };
+    const clean = text.replace(/^\uFEFF/, '').trim();
+    if (!clean) return { matchedFormat: false, stems: [] };
+
+    const stems = [];
+    if (clean.startsWith('{') || clean.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(clean);
+        const collectArr = (arr) => {
+          for (const item of arr) {
+            if (typeof item === 'string') {
+              const norm = normalizeStarredStem(item);
+              if (norm) stems.push(norm);
+            }
+          }
+        };
+
+        if (Array.isArray(parsed)) {
+          const allStrings = parsed.every(x => typeof x === 'string');
+          if (!strictJsonCheck || allStrings) {
+            collectArr(parsed);
+            return { matchedFormat: true, stems };
+          }
+        } else if (parsed && typeof parsed === 'object') {
+          let foundStarredKey = false;
+          for (const key of ['starred', 'favorites', 'photos', 'images', 'files', 'items']) {
+            if (Array.isArray(parsed[key])) {
+              foundStarredKey = true;
+              collectArr(parsed[key]);
+            }
+          }
+          if (foundStarredKey) {
+            return { matchedFormat: true, stems };
+          }
+        }
+      } catch (_) {
+        if (strictJsonCheck) return { matchedFormat: false, stems: [] };
+      }
+      if (strictJsonCheck) return { matchedFormat: false, stems: [] };
+    }
+
+    // Fallback: newline or comma-separated plain text (.txt / .csv)
+    for (const rawLine of clean.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#') || line.startsWith('//')) continue;
+      for (const token of line.split(',')) {
+        const norm = normalizeStarredStem(token);
+        if (norm) stems.push(norm);
+      }
+    }
+    return { matchedFormat: stems.length > 0, stems };
+  }
+
+  function applyStarredStem(stem) {
+    if (stem.toLowerCase().includes('_starred')) return stem;
+    return `${stem}_starred`;
+  }
+
+  function applyStarredFilename(filename) {
+    const lastDot = filename.lastIndexOf('.');
+    const stem = lastDot === -1 ? filename : filename.substring(0, lastDot);
+    const ext = lastDot === -1 ? '' : filename.substring(lastDot);
+    if (!stem) return filename;
+
+    if (stem.length > 3) {
+      const tail3 = stem.slice(-3).toUpperCase();
+      if (tail3 === '.MP' || tail3 === '_MP') {
+        return `${applyStarredStem(stem.slice(0, -3))}${stem.slice(-3)}${ext}`;
+      }
+    }
+    return `${applyStarredStem(stem)}${ext}`;
+  }
+
+  function applyStarredToRelativePath(relPath) {
+    const norm = relPath.replace(/\\/g, '/');
+    const lastSlash = norm.lastIndexOf('/');
+    if (lastSlash === -1) return applyStarredFilename(norm);
+    const dir = norm.substring(0, lastSlash);
+    const filename = norm.substring(lastSlash + 1);
+    return `${dir}/${applyStarredFilename(filename)}`;
+  }
+
+  async function loadStarredListFromFile(file, replaceExisting = true, strictAutoDetect = false) {
+    try {
+      const text = await file.text();
+      const { matchedFormat, stems } = parseStarredListContent(text, strictAutoDetect);
+      if (strictAutoDetect && !matchedFormat) {
+        return false;
+      }
+      if (replaceExisting) {
+        starredStems = new Set(stems);
+        starredListSource = file.name;
+      } else {
+        for (const s of stems) starredStems.add(s);
+        starredListSource = starredListSource ? `${starredListSource}, ${file.name}` : file.name;
+      }
+      recomputeMatches();
+      return true;
+    } catch (err) {
+      console.warn('Failed to parse starred list file:', file.name, err);
+      return false;
+    }
+  }
+
+  function isFilenameStarred(filenameOrStem) {
+    if (filenameOrStem.toLowerCase().includes('_starred')) return true;
+    if (starredStems.size === 0) return false;
+    const norm = normalizeStarredStem(filenameOrStem);
+    return norm !== '' && starredStems.has(norm);
+  }
+
+  async function handleIncomingFiles(newFiles) {
+    const candidateListFiles = [];
+    const mediaCandidateFiles = [];
+
+    for (const file of newFiles) {
+      const relPath = file.customRelativePath || file.webkitRelativePath || file.name;
+      const parts = getPathParts(relPath);
+      if (isIgnoredSystemFile(parts)) continue;
+
+      if (parts.ext === 'json' || parts.ext === 'txt' || parts.ext === 'csv') {
+        candidateListFiles.push({ file, parts });
+      } else if (isSupportedMedia(parts.ext)) {
+        mediaCandidateFiles.push(file);
+      }
+    }
+
+    // Auto-load starred list files dropped alongside or inside the folder
+    const onlyListFilesDropped = mediaCandidateFiles.length === 0 && candidateListFiles.length > 0;
+    for (const { file, parts } of candidateListFiles) {
+      const lowerStem = parts.stem.toLowerCase();
+      const nameLooksLikeStarred = lowerStem.includes('star') || lowerStem.includes('fav');
+      if (onlyListFilesDropped) {
+        await loadStarredListFromFile(file, candidateListFiles.length === 1, false);
+      } else if (parts.ext === 'json') {
+        await loadStarredListFromFile(file, false, !nameLooksLikeStarred);
+      } else if (nameLooksLikeStarred) {
+        await loadStarredListFromFile(file, false, false);
+      }
+    }
+
+    if (mediaCandidateFiles.length > 0) {
+      rawFiles.push(...mediaCandidateFiles);
+    }
+
+    recomputeMatches();
+  }
+
+  function recomputeMatches() {
     // Group files by Directory + Base Stem
     const dirGroups = new Map(); // "dir/stem" (uppercase) -> { photos: [], videos: [], others: [] }
-    const allFilesWithParts = [];
 
     for (const file of rawFiles) {
       const relPath = file.customRelativePath || file.webkitRelativePath || file.name;
@@ -374,21 +601,19 @@ document.addEventListener('DOMContentLoaded', async () => {
       } else {
         group.others.push({ file, relPath, parts });
       }
-
-      allFilesWithParts.push({ file, relPath, parts, key, isExistingMP });
     }
 
     matchedPairs = [];
     passThroughFiles = [];
 
     // Form pairs and collect unmatched / pass-through files
-    for (const [key, group] of dirGroups.entries()) {
+    for (const [, group] of dirGroups.entries()) {
       if (group.photos.length > 0 && group.videos.length > 0) {
         // Matched Live Photo Pair!
         const photoItem = group.photos[0];
         const videoItem = group.videos[0];
         const format = (photoItem.parts.ext === 'heic' || photoItem.parts.ext === 'heif') ? 'heic' : 'jpeg';
-        const isStarred = photoItem.parts.stem.toLowerCase().includes('_starred');
+        const isStarred = isFilenameStarred(photoItem.parts.filename) || isFilenameStarred(videoItem.parts.filename);
 
         matchedPairs.push({
           dir: photoItem.parts.dir,
@@ -404,33 +629,38 @@ document.addEventListener('DOMContentLoaded', async () => {
         for (let i = 1; i < group.photos.length; i++) {
           const item = group.photos[i];
           const fmt = (item.parts.ext === 'heic' || item.parts.ext === 'heif') ? 'heic' : (item.parts.ext === 'jpg' || item.parts.ext === 'jpeg') ? 'jpeg' : 'other';
-          passThroughFiles.push({ file: item.file, relativePath: item.relPath, format: fmt, label: 'Photo', isStarred: item.parts.stem.toLowerCase().includes('_starred') });
+          passThroughFiles.push({ file: item.file, relativePath: item.relPath, format: fmt, label: 'Photo', isStarred: isFilenameStarred(item.parts.filename) });
         }
         for (let i = 1; i < group.videos.length; i++) {
           const item = group.videos[i];
-          passThroughFiles.push({ file: item.file, relativePath: item.relPath, format: 'video', label: 'Video', isStarred: item.parts.stem.toLowerCase().includes('_starred') });
+          passThroughFiles.push({ file: item.file, relativePath: item.relPath, format: 'video', label: 'Video', isStarred: isFilenameStarred(item.parts.filename) });
         }
       } else {
         // No match: Pass everything in this group through unmodified
         for (const p of group.photos) {
           const fmt = (p.parts.ext === 'heic' || p.parts.ext === 'heif') ? 'heic' : (p.parts.ext === 'jpg' || p.parts.ext === 'jpeg') ? 'jpeg' : 'other';
-          passThroughFiles.push({ file: p.file, relativePath: p.relPath, format: fmt, label: 'Photo (Single)', isStarred: p.parts.stem.toLowerCase().includes('_starred') });
+          passThroughFiles.push({ file: p.file, relativePath: p.relPath, format: fmt, label: 'Photo (Single)', isStarred: isFilenameStarred(p.parts.filename) });
         }
         for (const v of group.videos) {
-          passThroughFiles.push({ file: v.file, relativePath: v.relPath, format: 'video', label: 'Video (Standalone)', isStarred: v.parts.stem.toLowerCase().includes('_starred') });
+          passThroughFiles.push({ file: v.file, relativePath: v.relPath, format: 'video', label: 'Video (Standalone)', isStarred: isFilenameStarred(v.parts.filename) });
         }
       }
 
       // Add other non-live files (PNGs, GIFs, existing Motion Photos, metadata)
       for (const o of group.others) {
-        passThroughFiles.push({ file: o.file, relativePath: o.relPath, format: 'other', label: o.parts.ext.toUpperCase() || 'File', isStarred: o.parts.stem.toLowerCase().includes('_starred') });
+        passThroughFiles.push({ file: o.file, relativePath: o.relPath, format: 'other', label: o.parts.ext.toUpperCase() || 'File', isStarred: isFilenameStarred(o.parts.filename) });
       }
     }
 
     // Update Counts
+    const starredItemsCount = matchedPairs.filter(p => p.isStarred).length + passThroughFiles.filter(f => f.isStarred).length;
     livePhotoCountEl.textContent = matchedPairs.length;
     otherMediaCountEl.textContent = passThroughFiles.length;
     totalCountEl.textContent = matchedPairs.length + passThroughFiles.length;
+    if (starredCountEl && starredStatPill) {
+      starredCountEl.textContent = starredItemsCount;
+      starredStatPill.style.display = starredItemsCount > 0 ? 'inline-flex' : 'none';
+    }
 
     renderPairsList();
     updateUI();
@@ -455,10 +685,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         const starBadge = pair.isStarred ? '<span class="pair-badge star-badge">⭐ Starred</span>' : '';
 
         let targetBadge;
+        const starPrefix = pair.isStarred ? '_starred' : '';
         if (pair.format === 'heic') {
-          targetBadge = convertHeic ? '➔ .MP.JPG <span style="font-size: 11px; opacity: 0.8;"></span>' : '➔ .MP.HEIC';
+          targetBadge = convertHeic ? `➔ ${starPrefix}.MP.JPG` : `➔ ${starPrefix}.MP.HEIC`;
         } else {
-          targetBadge = '➔ .MP.JPG';
+          targetBadge = `➔ ${starPrefix}.MP.JPG`;
         }
 
         row.innerHTML = `
@@ -495,15 +726,24 @@ document.addEventListener('DOMContentLoaded', async () => {
         row.className = 'pair-row';
         const sizeMb = (item.file.size / (1024 * 1024)).toFixed(1);
         const isStandaloneHeic = item.format === 'heic';
-        const statusText = (isStandaloneHeic && convertHeic) ? '➔ .JPG <span style="font-size: 11px; opacity: 0.8;"></span>' : 'Pass-Through';
-        const statusColor = (isStandaloneHeic && convertHeic) ? 'var(--accent)' : 'var(--text-muted)';
+        const starBadge = item.isStarred ? '<span class="pair-badge star-badge">⭐ Starred</span>' : '';
+        let statusText = 'Pass-Through';
+        let statusColor = 'var(--text-muted)';
+        if (isStandaloneHeic && convertHeic) {
+          statusText = item.isStarred ? '➔ _starred.JPG' : '➔ .JPG';
+          statusColor = 'var(--accent)';
+        } else if (item.isStarred) {
+          statusText = '➔ _starred';
+          statusColor = '#fbbf24';
+        }
 
         row.innerHTML = `
           <div class="pair-info">
             <span class="pair-badge passthrough">${item.label}</span>
+            ${starBadge}
             <div>
               <div class="pair-name">${item.relativePath}</div>
-              <div class="pair-details">${sizeMb} MB • Included as-is</div>
+              <div class="pair-details">${sizeMb} MB • ${item.isStarred ? 'Renamed with _starred' : 'Included as-is'}</div>
             </div>
           </div>
           <div class="pair-status" style="color: ${statusColor};">${statusText}</div>
@@ -523,6 +763,20 @@ document.addEventListener('DOMContentLoaded', async () => {
   function updateUI() {
     const totalItems = matchedPairs.length + passThroughFiles.length;
     const hasFiles = totalItems > 0;
+    const hasStarredList = starredStems.size > 0 || Boolean(starredListSource);
+
+    if (starredBar && starredBarText) {
+      starredBar.classList.toggle('visible', hasStarredList);
+      if (hasStarredList) {
+        const matchedStarredCount = matchedPairs.filter(p => p.isStarred).length + passThroughFiles.filter(f => f.isStarred).length;
+        const srcLabel = starredListSource ? `<strong>${starredListSource}</strong>: ` : '';
+        if (hasFiles) {
+          starredBarText.innerHTML = `${srcLabel}${starredStems.size} listed • <strong>${matchedStarredCount}</strong> matched for <code>_starred</code> rename`;
+        } else {
+          starredBarText.innerHTML = `${srcLabel}${starredStems.size} image names ready — drop your photo folder to match & append <code>_starred</code>`;
+        }
+      }
+    }
 
     statsBar.classList.toggle('visible', hasFiles);
     if (optionsBar) optionsBar.classList.toggle('visible', hasFiles);
@@ -1340,6 +1594,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     let firstPreviewItem = null;
 
     async function* generateZipFiles() {
+      const yieldedZipPaths = new Set();
       // 1. Process and Mux all Live Photos one-by-one (zero-copy composite Blobs)
       for (let i = 0; i < totalPairs; i++) {
         const pair = matchedPairs[i];
@@ -1374,8 +1629,10 @@ document.addEventListener('DOMContentLoaded', async () => {
           targetExt = 'MP.JPG';
         }
 
-        const outputFilename = `${pair.stem}.${targetExt}`;
+        const outStem = pair.isStarred ? applyStarredStem(pair.stem) : pair.stem;
+        const outputFilename = `${outStem}.${targetExt}`;
         const zipPath = pair.dir ? `${pair.dir}/${outputFilename}` : outputFilename;
+        yieldedZipPaths.add(zipPath.toUpperCase());
 
         // Keep preview only for the first photo using disk-backed File references
         if (!firstPreviewItem) {
@@ -1410,7 +1667,12 @@ document.addEventListener('DOMContentLoaded', async () => {
           progressDetails.textContent = `Converting standalone HEIC ${item.file.name} to 100% JPG...`;
           const fileBuf = new Uint8Array(await item.file.arrayBuffer());
           const { jpegBlob } = await convertHeicToJpegWithExif(item.file, fileBuf);
-          const newRelativePath = item.relativePath.replace(/\.heic$/i, '.JPG').replace(/\.heif$/i, '.JPG');
+          let newRelativePath = item.relativePath.replace(/\.heic$/i, '.JPG').replace(/\.heif$/i, '.JPG');
+          if (item.isStarred) {
+            newRelativePath = applyStarredToRelativePath(newRelativePath);
+          }
+          if (yieldedZipPaths.has(newRelativePath.toUpperCase())) continue;
+          yieldedZipPaths.add(newRelativePath.toUpperCase());
           yield {
             name: newRelativePath,
             input: jpegBlob,
@@ -1418,8 +1680,13 @@ document.addEventListener('DOMContentLoaded', async () => {
           };
         } else {
           progressDetails.textContent = `Bundling media ${i + 1} of ${totalPassThrough}: ${item.file.name}...`;
+          const outRelativePath = item.isStarred
+            ? applyStarredToRelativePath(item.relativePath)
+            : item.relativePath;
+          if (yieldedZipPaths.has(outRelativePath.toUpperCase())) continue;
+          yieldedZipPaths.add(outRelativePath.toUpperCase());
           yield {
-            name: item.relativePath,
+            name: outRelativePath,
             input: item.file,
             lastModified: item.file.lastModified ? new Date(item.file.lastModified) : new Date()
           };
@@ -1449,10 +1716,14 @@ document.addEventListener('DOMContentLoaded', async () => {
   function showResults(zipBlob, numLivePhotos, numOtherMedia) {
     resultsCard.classList.add('visible');
     const zipSizeMb = (zipBlob.size / (1024 * 1024)).toFixed(1);
+    const numStarred = matchedPairs.filter(p => p.isStarred).length + passThroughFiles.filter(f => f.isStarred).length;
     
     let summaryText = `Converted ${numLivePhotos} Live Photos to Google Motion Photos`;
     if (numOtherMedia > 0) {
       summaryText += ` and preserved ${numOtherMedia} other media files`;
+    }
+    if (numStarred > 0) {
+      summaryText += ` • ${numStarred} marked _starred`;
     }
     summaryText += ` (${zipSizeMb} MB total)`;
 

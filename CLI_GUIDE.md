@@ -54,6 +54,15 @@ Sample Live Photos are ready in the `sample_images/` directory:
   --convert-heic
 ```
 
+### D. Mark & Rename Favorites from a Starred List (Optional)
+```bash
+./build/cli/livephotobridge \
+  --dir sample_images \
+  --starred ~/Desktop/starred_photos.json \
+  -o ~/Desktop/LivePhotoOutput
+```
+Accepts a JSON list (`{"starred": ["IMG_3009", "IMG_2741"]}` or `["IMG_3009"]`) or newline-separated `.txt`/`.csv`. Matching Live Photos and standalone media are renamed with `_starred` appended (e.g. `IMG_3009_starred.MP.HEIC`) and tagged with Favorite XMP metadata so you can search `_starred` in Google Photos to batch-favorite them.
+
 ---
 
 ## 3. Verify the Output
@@ -85,6 +94,7 @@ You will see:
 | `--photo <path>` | Single photo input (`.heic`, `.jpg`) |
 | `--video <path>` | Single video input (`.mov`, `.mp4`) |
 | `-o, --output <path>` | Output directory (default: same as input) |
+| `-s, --starred <path>` | Starred list (`.json` or `.txt`) to append `_starred` & tag favorites |
 | `-r, --recurse` | Recursively scan subdirectories |
 | `--convert-heic`, `--heic` | Convert HEIC photos to JPEG before muxing |
 | `--delete-originals` | Delete original photo and video after successful mux |

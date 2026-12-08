@@ -29,6 +29,7 @@ void printUsage(const char* progName) {
               << "  --photo <path>        Single photo input (.heic, .jpg)\n"
               << "  --video <path>        Single video input (.mov, .mp4)\n"
               << "  --output, -o <path>   Output directory (default: same as input)\n"
+              << "  --starred, -s <path>  Starred list (.json or .txt) to append _starred & tag favorites\n"
               << "  --recurse, -r         Recursively scan input directory\n"
               << "  --convert-heic, --heic Convert HEIC photos to JPEG\n"
               << "  --delete-originals    Delete original files after successful muxing\n"
@@ -78,6 +79,8 @@ int main(int argc, char* argv[]) {
             options.singleVideo = argv[++i];
         } else if ((arg == "--output" || arg == "-o") && i + 1 < argc) {
             options.outputDir = argv[++i];
+        } else if ((arg == "--starred" || arg == "-s") && i + 1 < argc) {
+            options.starredListPath = argv[++i];
         } else if (arg == "--recurse" || arg == "-r") {
             options.recurse = true;
         } else if (arg == "--convert-heic" || arg == "--heic") {
@@ -154,6 +157,9 @@ int main(int argc, char* argv[]) {
         if (!options.outputDir.empty()) {
             std::cout << "Output Directory : " << fs::absolute(options.outputDir).string() << "\n";
         }
+        if (!options.starredListPath.empty()) {
+            std::cout << "Starred List     : " << fs::absolute(options.starredListPath).string() << "\n";
+        }
         std::cout << "HEIC Conversion  : " << (options.convertHeicToJpg ? "Enabled (.JPG)" : "Pass-Through (.HEIC)") << "\n";
         std::cout << "Delete Originals : " << (options.deleteOriginals ? "Yes" : "No") << "\n";
         std::cout << "Batch Chunk Size : " << options.batchSize << " pairs\n";
@@ -175,6 +181,9 @@ int main(int argc, char* argv[]) {
         }
         if (result.passThroughMediaCopied > 0) {
             std::cout << "  Pass-Through Media Copied  : " << result.passThroughMediaCopied << "\n";
+        }
+        if (result.starredCount > 0 || !options.starredListPath.empty()) {
+            std::cout << "  Starred Favorites Marked   : " << result.starredCount << "\n";
         }
         std::cout << "  Total Execution Time       : " << std::fixed << std::setprecision(2) << result.totalTimeMs << " ms\n";
         if (result.pairsSucceeded > 0) {
@@ -199,5 +208,8 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    if (!result.errors.empty() && result.pairsSucceeded == 0) {
+        return 1;
+    }
     return (result.pairsFound > 0 && result.pairsSucceeded == 0) ? 1 : 0;
 }
