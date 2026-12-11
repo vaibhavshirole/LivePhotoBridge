@@ -44,7 +44,7 @@ public:
     // Helpers
     static FileItem inspectFile(const std::string& path);
     static std::vector<FileItem> scanDirectory(const std::string& dirPath, bool recurse);
-    static bool appendBinaryFile(const std::string& targetPath, const std::string& sourceToAppend);
+    static bool appendBinaryFile(const std::string& targetPath, const std::string& sourceToAppend, bool wrapInMpvdBox = false);
     static std::string getDatePart(const std::string& createDate);
 
     // Starred list helpers (supports JSON {"starred": [...]}, JSON array [...], and newline/CSV text)

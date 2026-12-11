@@ -24,10 +24,13 @@ public:
                           int64_t presentationTimestampUs,
                           bool isStarred = false);
 
-    // Build the standard Google Camera XMP XML packet
+    // Build the standard Google Camera + Motion Photo 1.0 Container XMP XML packet
     static std::string buildGCameraXmp(uint64_t videoOffset,
                                        int64_t presentationTimestampUs,
-                                       bool isStarred = false);
+                                       bool isStarred = false,
+                                       uint64_t gainMapLength = 0,
+                                       const std::string& existingXmpXml = "",
+                                       const std::string& videoMime = "video/quicktime");
 };
 
 } // namespace livephotobridge

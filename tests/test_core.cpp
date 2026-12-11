@@ -18,6 +18,62 @@ void testJpegModifierXmpConstruction() {
     assert(xmp.find("<GCamera:MicroVideoPresentationTimestampUs>8595185</GCamera:MicroVideoPresentationTimestampUs>") != std::string::npos);
     assert(xmp.find("<GCamera:MotionPhoto>1</GCamera:MotionPhoto>") != std::string::npos);
     assert(xmp.find("<GCamera:MotionPhotoPresentationTimestampUs>8595185</GCamera:MotionPhotoPresentationTimestampUs>") != std::string::npos);
+    assert(xmp.find("<Container:Directory>") != std::string::npos);
+    assert(xmp.find("Item:Semantic='Primary'") != std::string::npos);
+    assert(xmp.find("Item:Semantic='MotionPhoto'") != std::string::npos);
+    std::cout << "  ✓ Passed" << std::endl;
+}
+
+void testJpegModifierMergesExistingXmpAndGainMap() {
+    std::cout << "[TEST] JpegModifier merges pre-existing Apple XMP (no duplicate APP1) & detects GainMap..." << std::endl;
+
+    const std::string xmpNs = std::string("http://ns.adobe.com/xap/1.0/", 28) + '\0';
+    const std::string appleXmp =
+        "<?xpacket begin='\xEF\xBB\xBF' id='W5M0MpCehiHzreSzNTczkc9d'?>"
+        "<x:xmpmeta xmlns:x='adobe:ns:meta/'>"
+        "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+        "<rdf:Description rdf:about='' xmlns:xmp='http://ns.adobe.com/xap/1.0/' xmp:CreatorTool='27.2.1'>"
+        "<xmp:CreateDate>2026-11-20T13:34:51</xmp:CreateDate>"
+        "</rdf:Description>"
+        "</rdf:RDF>"
+        "</x:xmpmeta>"
+        "<?xpacket end='w'?>";
+
+    uint16_t appleApp1Len = static_cast<uint16_t>(2 + xmpNs.size() + appleXmp.size());
+    std::vector<uint8_t> jpeg;
+    // Primary JPEG: SOI + JFIF APP0 + Apple XMP APP1 + SOS + scan data + EOI
+    jpeg.insert(jpeg.end(), { 0xFF, 0xD8 });
+    jpeg.insert(jpeg.end(), { 0xFF, 0xE0, 0x00, 0x07, 'J', 'F', 'I', 'F', 0x00 });
+    jpeg.push_back(0xFF);
+    jpeg.push_back(0xE1);
+    jpeg.push_back(static_cast<uint8_t>((appleApp1Len >> 8) & 0xFF));
+    jpeg.push_back(static_cast<uint8_t>(appleApp1Len & 0xFF));
+    jpeg.insert(jpeg.end(), xmpNs.begin(), xmpNs.end());
+    jpeg.insert(jpeg.end(), appleXmp.begin(), appleXmp.end());
+    // Minimal SOS (len=4 -> 2 bytes header body) + 2 bytes entropy data (with escaped 0xFF 0x00) + Primary EOI
+    jpeg.insert(jpeg.end(), { 0xFF, 0xDA, 0x00, 0x04, 0x00, 0x00, 0x12, 0xFF, 0x00, 0x34, 0xFF, 0xD9 });
+
+    // Trailing 10-byte HDR GainMap JPEG stream after Primary EOI
+    std::vector<uint8_t> gainMap = { 0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xD9 };
+    jpeg.insert(jpeg.end(), gainMap.begin(), gainMap.end());
+
+    bool ok = JpegModifier::injectXmp(jpeg, 999999, 750000, true);
+    assert(ok);
+
+    // Count occurrences of standard XMP namespace header in entire buffer
+    std::string raw(reinterpret_cast<const char*>(jpeg.data()), jpeg.size());
+    size_t count = 0;
+    size_t searchPos = 0;
+    while ((searchPos = raw.find(xmpNs, searchPos)) != std::string::npos) {
+        ++count;
+        searchPos += xmpNs.size();
+    }
+    assert(count == 1); // Strictly ONE XMP APP1 segment!
+    assert(raw.find("<GCamera:MotionPhoto>1</GCamera:MotionPhoto>") != std::string::npos);
+    assert(raw.find("Item:Semantic='GainMap' Item:Length='10'") != std::string::npos);
+    assert(raw.find("Item:Semantic='MotionPhoto' Item:Length='999999'") != std::string::npos);
+    assert(raw.find("2026-11-20T13:34:51") != std::string::npos); // Preserved Apple XMP!
+    assert(raw.find("<xmp:Label>Favorite</xmp:Label>") != std::string::npos);
     std::cout << "  ✓ Passed" << std::endl;
 }
 
@@ -193,6 +249,7 @@ void testStarredListParsingAndNormalization() {
 
     assert(PhotoMuxer::normalizeStarredStem("IMG_5454") == "IMG_5454");
     assert(PhotoMuxer::normalizeStarredStem("IMG_5454_starred") == "IMG_5454");
+    assert(PhotoMuxer::normalizeStarredStem("IMG_5671 Copy_starred") == "IMG_5671");
     assert(PhotoMuxer::normalizeStarredStem("folder/img_5454_starred.HEIC") == "IMG_5454");
     assert(PhotoMuxer::normalizeStarredStem("IMG_5454.MP.JPG") == "IMG_5454");
 
@@ -298,6 +355,7 @@ int main() {
     testJpegModifierXmpConstruction();
     testJpegModifierStarredXmp();
     testJpegModifierApp1Injection();
+    testJpegModifierMergesExistingXmpAndGainMap();
     testFileFiltering();
     testPairMatcherTier1Uuid();
     testPairMatcherTier2DateStemFallback();

@@ -113,6 +113,12 @@ bool HeicModifier::addXmpData(const std::string& targetPhotoPath,
                               bool isStarred) {
     std::string config = ensureConfigFile();
 
+    uint64_t mpvdHeaderSize = (videoOffset + 8 <= 0xFFFFFFFFULL) ? 8 : 16;
+    std::string containerDir =
+        "[{Item={Mime=image/heic,Semantic=Primary,Length=0,Padding=" + std::to_string(mpvdHeaderSize) +
+        "}},{Item={Mime=video/quicktime,Semantic=MotionPhoto,Length=" + std::to_string(videoOffset) +
+        ",Padding=0}}]";
+
     std::vector<std::string> args = {
         "-config", config,
         "-overwrite_original",
@@ -124,7 +130,8 @@ bool HeicModifier::addXmpData(const std::string& targetPhotoPath,
         "-XMP-GCamera:MicroVideoPresentationTimestampUs=" + std::to_string(presentationTimestampUs),
         "-XMP-GCamera:MotionPhoto=1",
         "-XMP-GCamera:MotionPhotoVersion=1",
-        "-XMP-GCamera:MotionPhotoPresentationTimestampUs=" + std::to_string(presentationTimestampUs)
+        "-XMP-GCamera:MotionPhotoPresentationTimestampUs=" + std::to_string(presentationTimestampUs),
+        "-XMP-GContainer:ContainerDirectory=" + containerDir
     };
 
     if (isStarred) {

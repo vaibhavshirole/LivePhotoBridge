@@ -420,6 +420,9 @@ document.addEventListener('DOMContentLoaded', async () => {
       s = s.slice(0, -8);
     }
 
+    // Strip iOS Photos duplicate suffix like " Copy" or " Copy 2"
+    s = s.replace(/\s+copy(?:\s+\d+)?$/i, '');
+
     return s.trim().toUpperCase();
   }
 
@@ -804,9 +807,41 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   // --- Core Muxing Engine ---
-  function buildGCameraXmp(videoOffset, ptsUs = 750000, isStarred = false) {
-    const starXml = isStarred ? `
- <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+  function extractExistingRdfInner(existingXmpXml) {
+    if (!existingXmpXml || typeof existingXmpXml !== 'string') return '';
+    const rdfOpen = existingXmpXml.match(/<rdf:RDF\b[^>]*>/i);
+    if (!rdfOpen) return '';
+    const startIdx = rdfOpen.index + rdfOpen[0].length;
+    const endIdx = existingXmpXml.lastIndexOf('</rdf:RDF>');
+    if (endIdx === -1 || endIdx <= startIdx) return '';
+
+    let inner = existingXmpXml.slice(startIdx, endIdx);
+    // Strip any pre-existing GCamera / Container MotionPhoto tags if re-muxing
+    inner = inner
+      .replace(/<(?:GCamera|Camera):[^>]*>[\s\S]*?<\/(?:GCamera|Camera):[^>]*>/gi, '')
+      .replace(/<(?:GCamera|Camera):[^>]*\/>/gi, '')
+      .replace(/\s+(?:GCamera|Camera):[A-Za-z0-9_]+=(?:"[^"]*"|'[^']*')/gi, '')
+      .replace(/<(?:GContainer|Container):Directory\b[\s\S]*?<\/(?:GContainer|Container):Directory>/gi, '');
+
+    // Drop any empty <rdf:Description .../> left behind
+    inner = inner.replace(/<rdf:Description\b[^>]*>\s*<\/rdf:Description>/gi, '').trim();
+    return inner;
+  }
+
+  function buildGCameraXmp(videoOffset, ptsUs = 750000, isStarred = false, opts = {}) {
+    const imageMime = opts.imageMime || 'image/jpeg';
+    const videoMime = opts.videoMime || 'video/quicktime';
+    const primaryPadding = opts.primaryPadding !== undefined ? opts.primaryPadding : 0;
+    const gainMapLength = opts.gainMapLength || 0;
+    const existingRdfInner = extractExistingRdfInner(opts.existingXmpXml || '');
+
+    const hasExistingGainMapItem = /Semantic=(?:"GainMap"|'GainMap')|<[^:>]+:Semantic>\s*GainMap\s*</i.test(existingRdfInner);
+    const gainMapLi = (gainMapLength > 0 && !hasExistingGainMapItem) ? `
+    <rdf:li rdf:parseType="Resource">
+     <Container:Item Item:Mime="image/jpeg" Item:Semantic="GainMap" Item:Length="${gainMapLength}" Item:Padding="0"/>
+    </rdf:li>` : '';
+
+    const starTags = isStarred ? `
   <xmp:Rating>5</xmp:Rating>
   <xmp:Label>Favorite</xmp:Label>
   <dc:subject>
@@ -814,24 +849,49 @@ document.addEventListener('DOMContentLoaded', async () => {
     <rdf:li>Favorite</rdf:li>
     <rdf:li>Starred</rdf:li>
    </rdf:Bag>
-  </dc:subject>
- </rdf:Description>` : '';
+  </dc:subject>` : '';
+
+    const starNs = isStarred
+      ? '\n  xmlns:xmp="http://ns.adobe.com/xap/1.0/"\n  xmlns:dc="http://purl.org/dc/elements/1.1/"'
+      : '';
+
+    const preservedBlock = existingRdfInner ? `\n ${existingRdfInner}` : '';
 
     return `<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>
 <x:xmpmeta xmlns:x="adobe:ns:meta/">
 <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
- <rdf:Description rdf:about="" xmlns:GCamera="http://ns.google.com/photos/1.0/camera/">
+ <rdf:Description rdf:about=""
+  xmlns:GCamera="http://ns.google.com/photos/1.0/camera/"
+  xmlns:Container="http://ns.google.com/photos/1.0/container/"
+  xmlns:Item="http://ns.google.com/photos/1.0/container/item/"${starNs}>
   <GCamera:MicroVideo>1</GCamera:MicroVideo>
+  <GCamera:MicroVideoVersion>1</GCamera:MicroVideoVersion>
   <GCamera:MicroVideoOffset>${videoOffset}</GCamera:MicroVideoOffset>
   <GCamera:MicroVideoPresentationTimestampUs>${ptsUs}</GCamera:MicroVideoPresentationTimestampUs>
-  <GCamera:MicroVideoVersion>1</GCamera:MicroVideoVersion>
   <GCamera:MotionPhoto>1</GCamera:MotionPhoto>
-  <GCamera:MotionPhotoPresentationTimestampUs>${ptsUs}</GCamera:MotionPhotoPresentationTimestampUs>
   <GCamera:MotionPhotoVersion>1</GCamera:MotionPhotoVersion>
- </rdf:Description>${starXml}
+  <GCamera:MotionPhotoPresentationTimestampUs>${ptsUs}</GCamera:MotionPhotoPresentationTimestampUs>
+  <Container:Directory>
+   <rdf:Seq>
+    <rdf:li rdf:parseType="Resource">
+     <Container:Item Item:Mime="${imageMime}" Item:Semantic="Primary" Item:Length="0" Item:Padding="${primaryPadding}"/>
+    </rdf:li>${gainMapLi}
+    <rdf:li rdf:parseType="Resource">
+     <Container:Item Item:Mime="${videoMime}" Item:Semantic="MotionPhoto" Item:Length="${videoOffset}" Item:Padding="0"/>
+    </rdf:li>
+   </rdf:Seq>
+  </Container:Directory>${starTags}
+ </rdf:Description>${preservedBlock}
 </rdf:RDF>
 </x:xmpmeta>
 <?xpacket end="w"?>`;
+  }
+
+  function getVideoMimeType(videoFile) {
+    if (videoFile && typeof videoFile.name === 'string' && videoFile.name.toLowerCase().endsWith('.mp4')) {
+      return 'video/mp4';
+    }
+    return 'video/quicktime';
   }
 
   // --- Extract original EXIF payload from HEIC container ---
@@ -992,12 +1052,145 @@ document.addEventListener('DOMContentLoaded', async () => {
     return { jpegBlob };
   }
 
-  function muxJpeg(photoBlobOrBytes, videoBlobOrBytes, ptsUs = 750000, isStarred = false) {
+  function inspectPrimaryJpegStructure(jpegBytes) {
+    // Walk primary JPEG markers to locate:
+    // 1. Existing standard XMP APP1 segment(s) ("http://ns.adobe.com/xap/1.0/\0")
+    // 2. Clean insertion offset right after JFIF (APP0) / Exif (APP1), before MPF (APP2)
+    // 3. Primary JPEG EOI (0xFFD9) so any trailing GainMap JPEG length is accounted for
+    const XMP_NS = "http://ns.adobe.com/xap/1.0/\0";
+    const decoder = new TextDecoder();
+    let insertPos = 2;
+    const xmpRanges = [];
+    const existingXmlParts = [];
+    let primaryEnd = jpegBytes.length;
+
+    if (jpegBytes.length < 4 || jpegBytes[0] !== 0xFF || jpegBytes[1] !== 0xD8) {
+      return { insertPos: 2, xmpRanges: [], existingXmpXml: '', gainMapLength: 0 };
+    }
+
+    let pos = 2;
+    while (pos < jpegBytes.length - 1) {
+      if (jpegBytes[pos] !== 0xFF) {
+        pos++;
+        continue;
+      }
+      while (pos < jpegBytes.length - 1 && jpegBytes[pos + 1] === 0xFF) {
+        pos++;
+      }
+      if (pos >= jpegBytes.length - 1) break;
+
+      const marker = jpegBytes[pos + 1];
+      if (marker === 0xD9) {
+        // Primary JPEG EOI
+        primaryEnd = pos + 2;
+        break;
+      }
+      if (marker === 0xD8 || (marker >= 0xD0 && marker <= 0xD7) || marker === 0x01) {
+        pos += 2;
+        continue;
+      }
+      if (pos + 4 > jpegBytes.length) break;
+      const segLen = (jpegBytes[pos + 2] << 8) | jpegBytes[pos + 3];
+      if (segLen < 2 || pos + 2 + segLen > jpegBytes.length) break;
+
+      if (marker === 0xDA) {
+        // Start of Scan (SOS): skip SOS header, then scan entropy stream until unescaped marker
+        pos += 2 + segLen;
+        while (pos < jpegBytes.length - 1) {
+          if (jpegBytes[pos] === 0xFF) {
+            const next = jpegBytes[pos + 1];
+            if (next === 0x00) {
+              pos += 2;
+              continue;
+            }
+            if (next >= 0xD0 && next <= 0xD7) {
+              pos += 2;
+              continue;
+            }
+            if (next === 0xFF) {
+              pos += 1;
+              continue;
+            }
+            break; // Reached next real JPEG marker (e.g. DNL or EOI 0xFFD9)
+          }
+          pos++;
+        }
+        continue;
+      }
+
+      const segEnd = pos + 2 + segLen;
+      if (marker === 0xE0) {
+        // JFIF / JFXX APP0
+        insertPos = segEnd;
+      } else if (marker === 0xE1) {
+        // Check for Exif vs standard XMP
+        if (segLen >= 8 &&
+            jpegBytes[pos + 4] === 0x45 && jpegBytes[pos + 5] === 0x78 &&
+            jpegBytes[pos + 6] === 0x69 && jpegBytes[pos + 7] === 0x66 &&
+            jpegBytes[pos + 8] === 0x00) {
+          insertPos = segEnd;
+        } else if (segLen > 2 + XMP_NS.length) {
+          let isStandardXmp = true;
+          for (let k = 0; k < XMP_NS.length; k++) {
+            if (jpegBytes[pos + 4 + k] !== XMP_NS.charCodeAt(k)) {
+              isStandardXmp = false;
+              break;
+            }
+          }
+          if (isStandardXmp) {
+            xmpRanges.push({ start: pos, end: segEnd });
+            const xmlSlice = jpegBytes.subarray(pos + 4 + XMP_NS.length, segEnd);
+            existingXmlParts.push(decoder.decode(xmlSlice));
+          }
+        }
+      }
+
+      pos = segEnd;
+    }
+
+    let gainMapLength = 0;
+    if (primaryEnd + 2 < jpegBytes.length &&
+        jpegBytes[primaryEnd] === 0xFF &&
+        jpegBytes[primaryEnd + 1] === 0xD8) {
+      gainMapLength = jpegBytes.length - primaryEnd;
+    }
+
+    const existingXmpXml = existingXmlParts.length > 0 ? existingXmlParts[existingXmlParts.length - 1] : '';
+    return { insertPos, xmpRanges, existingXmpXml, gainMapLength };
+  }
+
+  async function muxJpeg(photoBlobOrBytes, videoBlobOrBytes, ptsUs = 750000, isStarred = false, videoMime = 'video/quicktime') {
     const videoSize = videoBlobOrBytes.size !== undefined ? videoBlobOrBytes.size : videoBlobOrBytes.byteLength;
-    const xmpXml = buildGCameraXmp(videoSize, ptsUs, isStarred);
+    const pBlob = photoBlobOrBytes instanceof Blob ? photoBlobOrBytes : new Blob([photoBlobOrBytes]);
+    const vBlob = videoBlobOrBytes instanceof Blob ? videoBlobOrBytes : new Blob([videoBlobOrBytes]);
+    const photoBytes = photoBlobOrBytes instanceof Uint8Array
+      ? photoBlobOrBytes
+      : new Uint8Array(await pBlob.arrayBuffer());
+
+    const { insertPos, xmpRanges, existingXmpXml, gainMapLength } = inspectPrimaryJpegStructure(photoBytes);
+
+    const xmpXml = buildGCameraXmp(videoSize, ptsUs, isStarred, {
+      imageMime: 'image/jpeg',
+      videoMime,
+      primaryPadding: 0,
+      gainMapLength,
+      existingXmpXml
+    });
+
     const encoder = new TextEncoder();
     const headerBytes = encoder.encode("http://ns.adobe.com/xap/1.0/\0");
-    const xmlBytes = encoder.encode(xmpXml);
+    let xmlBytes = encoder.encode(xmpXml);
+
+    // Guard 16-bit JPEG APP1 length limit (65535 bytes)
+    if (2 + headerBytes.length + xmlBytes.length > 65535) {
+      const compactXml = buildGCameraXmp(videoSize, ptsUs, isStarred, {
+        imageMime: 'image/jpeg',
+        videoMime,
+        primaryPadding: 0,
+        gainMapLength
+      });
+      xmlBytes = encoder.encode(compactXml);
+    }
 
     const app1Length = 2 + headerBytes.length + xmlBytes.length;
     const app1Segment = new Uint8Array(2 + app1Length);
@@ -1008,24 +1201,55 @@ document.addEventListener('DOMContentLoaded', async () => {
     app1Segment.set(headerBytes, 4);
     app1Segment.set(xmlBytes, 4 + headerBytes.length);
 
-    const pBlob = photoBlobOrBytes instanceof Blob ? photoBlobOrBytes : new Blob([photoBlobOrBytes]);
-    const vBlob = videoBlobOrBytes instanceof Blob ? videoBlobOrBytes : new Blob([videoBlobOrBytes]);
+    // Build zero-copy disk-backed Blob slices with strictly ONE primary XMP APP1 segment
+    const parts = [];
+    if (xmpRanges.length > 0) {
+      let cursor = 0;
+      for (let idx = 0; idx < xmpRanges.length; idx++) {
+        const r = xmpRanges[idx];
+        if (r.start > cursor) {
+          parts.push(pBlob.slice(cursor, r.start));
+        }
+        if (idx === 0) {
+          parts.push(app1Segment);
+        }
+        cursor = r.end;
+      }
+      if (cursor < pBlob.size) {
+        parts.push(pBlob.slice(cursor));
+      }
+    } else {
+      parts.push(pBlob.slice(0, insertPos), app1Segment, pBlob.slice(insertPos));
+    }
+    parts.push(vBlob);
 
-    // Zero-copy composite Blob: [SOI (2 bytes), APP1 XMP, JPEG body on disk, Video File on disk]
-    return new Blob([
-      pBlob.slice(0, 2),
-      app1Segment,
-      pBlob.slice(2),
-      vBlob
-    ], { type: 'image/jpeg' });
+    return new Blob(parts, { type: 'image/jpeg' });
   }
 
-  function muxHeic(photoBytes, videoBlobOrBytes, ptsUs = 750000, isStarred = false, photoBlob = null) {
+  function buildMpvdHeader(videoSize) {
+    if (videoSize + 8 <= 0xFFFFFFFF) {
+      const hdr = new Uint8Array(8);
+      const dv = new DataView(hdr.buffer);
+      dv.setUint32(0, videoSize + 8);
+      hdr.set([0x6d, 0x70, 0x76, 0x64], 4); // "mpvd"
+      return hdr;
+    }
+    const hdr = new Uint8Array(16);
+    const dv = new DataView(hdr.buffer);
+    dv.setUint32(0, 1);
+    hdr.set([0x6d, 0x70, 0x76, 0x64], 4); // "mpvd"
+    const total = videoSize + 16;
+    dv.setUint32(8, Math.floor(total / 4294967296));
+    dv.setUint32(12, total >>> 0);
+    return hdr;
+  }
+
+  function muxHeic(photoBytes, videoBlobOrBytes, ptsUs = 750000, isStarred = false, photoBlob = null, videoMime = 'video/quicktime') {
     const videoSize = videoBlobOrBytes.size !== undefined ? videoBlobOrBytes.size : videoBlobOrBytes.byteLength;
     const vBlob = videoBlobOrBytes instanceof Blob ? videoBlobOrBytes : new Blob([videoBlobOrBytes]);
-    const xmpXml = buildGCameraXmp(videoSize, ptsUs, isStarred);
+    const mpvdHdr = buildMpvdHeader(videoSize);
     const encoder = new TextEncoder();
-    const xmpBytes = encoder.encode(xmpXml);
+    const decoder = new TextDecoder();
 
     const view = new DataView(photoBytes.buffer, photoBytes.byteOffset, photoBytes.byteLength);
 
@@ -1054,7 +1278,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     if (!meta || !mdat) {
       const pPart = photoBlob || photoBytes.slice();
-      return new Blob([pPart, vBlob], { type: 'image/heic' });
+      return new Blob([pPart, mpvdHdr, vBlob], { type: 'image/heic' });
     }
 
     // 2. Parse meta child boxes
@@ -1073,13 +1297,82 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     if (!children["pitm"] || !children["iinf"] || !children["iloc"]) {
       const pPart = photoBlob || photoBytes.slice();
-      return new Blob([pPart, vBlob], { type: 'image/heic' });
+      return new Blob([pPart, mpvdHdr, vBlob], { type: 'image/heic' });
     }
 
     // 3. Read pitm (primary item ID)
     const pitm = children["pitm"];
     const pitmVer = photoBytes[pitm.pos + 8];
     const primaryItemId = (pitmVer === 0) ? view.getUint16(pitm.pos + 12) : view.getUint32(pitm.pos + 12);
+
+    // 3b. Scan iinf + iref to detect any pre-existing application/rdf+xml XMP item referencing primaryItemId
+    const iinf = children["iinf"];
+    const iinfVer = photoBytes[iinf.pos + 8];
+    const rdfMimeItemIds = new Set();
+    {
+      let ip = iinf.pos + (iinfVer === 0 ? 14 : 16);
+      const iinfEnd = iinf.pos + iinf.sz;
+      while (ip + 12 <= iinfEnd) {
+        const isz = view.getUint32(ip);
+        if (isz < 12 || ip + isz > iinfEnd) break;
+        const iname = String.fromCharCode(photoBytes[ip+4], photoBytes[ip+5], photoBytes[ip+6], photoBytes[ip+7]);
+        if (iname === "infe") {
+          const iver = photoBytes[ip + 8];
+          if (iver === 2 || iver === 3) {
+            const iid = (iver === 2) ? view.getUint16(ip + 12) : view.getUint32(ip + 12);
+            const typeOff = (iver === 2) ? 16 : 18;
+            if (ip + typeOff + 4 <= ip + isz) {
+              const itype = String.fromCharCode(
+                photoBytes[ip + typeOff], photoBytes[ip + typeOff + 1],
+                photoBytes[ip + typeOff + 2], photoBytes[ip + typeOff + 3]
+              );
+              if (itype === "mime") {
+                const strBytes = photoBytes.subarray(ip + typeOff + 4, ip + isz);
+                const mimeStr = decoder.decode(strBytes);
+                if (mimeStr.includes("application/rdf+xml")) {
+                  rdfMimeItemIds.add(iid);
+                }
+              }
+            }
+          }
+        }
+        ip += isz;
+      }
+    }
+
+    const hasIref = !!children["iref"];
+    let existingXmpItemId = null;
+    if (hasIref && rdfMimeItemIds.size > 0) {
+      const iref = children["iref"];
+      const irefVer = photoBytes[iref.pos + 8];
+      let rp = iref.pos + 12;
+      const irefEnd = iref.pos + iref.sz;
+      while (rp + 8 <= irefEnd) {
+        const rsz = view.getUint32(rp);
+        if (rsz < 8 || rp + rsz > irefEnd) break;
+        const rtype = String.fromCharCode(photoBytes[rp+4], photoBytes[rp+5], photoBytes[rp+6], photoBytes[rp+7]);
+        if (rtype === "cdsc") {
+          const idSize = (irefVer === 0) ? 2 : 4;
+          if (rp + 8 + idSize + 2 <= rp + rsz) {
+            const fromId = (irefVer === 0) ? view.getUint16(rp + 8) : view.getUint32(rp + 8);
+            const refCount = view.getUint16(rp + 8 + idSize);
+            if (rdfMimeItemIds.has(fromId)) {
+              for (let r = 0; r < refCount; r++) {
+                const toOff = rp + 8 + idSize + 2 + r * idSize;
+                if (toOff + idSize > rp + rsz) break;
+                const toId = (irefVer === 0) ? view.getUint16(toOff) : view.getUint32(toOff);
+                if (toId === primaryItemId) {
+                  existingXmpItemId = fromId;
+                  break;
+                }
+              }
+            }
+          }
+        }
+        if (existingXmpItemId !== null) break;
+        rp += rsz;
+      }
+    }
 
     // 4. Parse iloc items and find max item ID
     const iloc = children["iloc"];
@@ -1141,7 +1434,9 @@ document.addEventListener('DOMContentLoaded', async () => {
       const extents = [];
 
       for (let j = 0; j < extentCount; j++) {
+        let extIndexBytes = null;
         if ((ilocVer === 1 || ilocVer === 2) && indexSize > 0) {
+          extIndexBytes = photoBytes.subarray(p, p + indexSize);
           p += indexSize;
         }
         let extOffset = 0;
@@ -1169,45 +1464,140 @@ document.addEventListener('DOMContentLoaded', async () => {
         } else {
           p += lengthSize;
         }
-        extents.push({ extOffset, extLen });
+        extents.push({ extIndexBytes, extOffset, extLen });
       }
       ilocItems.push({ iid, cm, drefIdx, baseOffset, extents });
     }
 
-    const newItemId = maxItemId + 1;
-
-    // 5. Build infe box (41 bytes)
-    const mimeType = "application/rdf+xml\0";
-    const infeLen = 12 + 2 + 2 + 4 + 1 + mimeType.length; // 41 bytes
-    const infeBox = new Uint8Array(infeLen);
-    const infeView = new DataView(infeBox.buffer);
-    infeView.setUint32(0, infeLen);
-    infeBox.set([0x69, 0x6e, 0x66, 0x65], 4); // "infe"
-    infeBox[8] = 2; // version 2
-    infeBox[9] = 0; infeBox[10] = 0; infeBox[11] = 1; // flags (hidden item = 1)
-    infeView.setUint16(12, newItemId);
-    infeView.setUint16(14, 0); // item_protection_index = 0
-    infeBox.set([0x6d, 0x69, 0x6d, 0x65], 16); // "mime"
-    infeBox[20] = 0; // null item_name
-    for (let k = 0; k < mimeType.length; k++) {
-      infeBox[21 + k] = mimeType.charCodeAt(k);
+    // 4b. If an existing primary XMP item was found, read & merge its RDF metadata so only ONE primary XMP item exists!
+    let existingXmpXml = '';
+    let reuseExistingItem = false;
+    if (existingXmpItemId !== null) {
+      const existingIloc = ilocItems.find(it => it.iid === existingXmpItemId);
+      if (existingIloc && existingIloc.cm === 0 && existingIloc.extents.length > 0) {
+        const chunks = [];
+        let valid = true;
+        for (const ext of existingIloc.extents) {
+          const start = existingIloc.baseOffset + ext.extOffset;
+          const end = start + ext.extLen;
+          if (start >= 0 && end <= photoBytes.length) {
+            chunks.push(decoder.decode(photoBytes.subarray(start, end)));
+          } else {
+            valid = false;
+            break;
+          }
+        }
+        if (valid) {
+          existingXmpXml = chunks.join('');
+          reuseExistingItem = true;
+        }
+      }
     }
 
-    // 6. Build cdsc box in iref (14 bytes)
-    const cdscLen = 14;
-    const cdscBox = new Uint8Array(cdscLen);
-    const cdscView = new DataView(cdscBox.buffer);
-    cdscView.setUint32(0, cdscLen);
-    cdscBox.set([0x63, 0x64, 0x73, 0x63], 4); // "cdsc"
-    cdscView.setUint16(8, newItemId);
-    cdscView.setUint16(10, 1); // reference_count = 1
-    cdscView.setUint16(12, primaryItemId);
+    const xmpXml = buildGCameraXmp(videoSize, ptsUs, isStarred, {
+      imageMime: 'image/heic',
+      videoMime,
+      primaryPadding: mpvdHdr.length,
+      existingXmpXml
+    });
+    const xmpBytes = encoder.encode(xmpXml);
 
-    // 7. Calculate total offset shift
-    const newIlocEntryLen = (ilocVer < 2 ? 2 : 4) + ((ilocVer === 1 || ilocVer === 2) ? 2 : 0) + 2 + baseOffsetSize + 2 + offsetSize + lengthSize;
-    const hasIref = !!children["iref"];
-    let metaGrowth = infeBox.length + cdscBox.length + newIlocEntryLen;
-    if (!hasIref) metaGrowth += 12; // iref header + ver/flags
+    // 5. Build iinf and iref (unchanged if reusing existing primary XMP item!)
+    let newIinf;
+    let finalIref;
+    const targetXmpItemId = reuseExistingItem ? existingXmpItemId : (maxItemId + 1);
+
+    if (reuseExistingItem) {
+      newIinf = photoBytes.subarray(iinf.pos, iinf.pos + iinf.sz);
+      const iref = children["iref"];
+      finalIref = photoBytes.subarray(iref.pos, iref.pos + iref.sz);
+    } else {
+      const mimeType = "application/rdf+xml\0";
+      const useInfeV3 = targetXmpItemId > 0xFFFF;
+      const infeLen = 12 + (useInfeV3 ? 4 : 2) + 2 + 4 + 1 + mimeType.length;
+      const infeBox = new Uint8Array(infeLen);
+      const infeView = new DataView(infeBox.buffer);
+      infeView.setUint32(0, infeLen);
+      infeBox.set([0x69, 0x6e, 0x66, 0x65], 4); // "infe"
+      infeBox[8] = useInfeV3 ? 3 : 2;
+      infeBox[9] = 0; infeBox[10] = 0; infeBox[11] = 1; // flags (hidden item = 1)
+      let ipOff = 12;
+      if (useInfeV3) {
+        infeView.setUint32(ipOff, targetXmpItemId); ipOff += 4;
+      } else {
+        infeView.setUint16(ipOff, targetXmpItemId); ipOff += 2;
+      }
+      infeView.setUint16(ipOff, 0); ipOff += 2; // item_protection_index = 0
+      infeBox.set([0x6d, 0x69, 0x6d, 0x65], ipOff); ipOff += 4; // "mime"
+      infeBox[ipOff++] = 0; // null item_name
+      for (let k = 0; k < mimeType.length; k++) {
+        infeBox[ipOff + k] = mimeType.charCodeAt(k);
+      }
+
+      newIinf = new Uint8Array(iinf.sz + infeBox.length);
+      newIinf.set(photoBytes.subarray(iinf.pos, iinf.pos + iinf.sz), 0);
+      const newIinfView = new DataView(newIinf.buffer);
+      newIinfView.setUint32(0, newIinf.length);
+      if (iinfVer === 0) {
+        const oc = view.getUint16(iinf.pos + 12);
+        newIinfView.setUint16(12, oc + 1);
+      } else {
+        const oc = view.getUint32(iinf.pos + 12);
+        newIinfView.setUint32(12, oc + 1);
+      }
+      newIinf.set(infeBox, iinf.sz);
+
+      const irefVer = hasIref ? photoBytes[children["iref"].pos + 8] : ((targetXmpItemId > 0xFFFF || primaryItemId > 0xFFFF) ? 1 : 0);
+      const cdscLen = (irefVer === 0) ? 14 : 18;
+      const cdscBox = new Uint8Array(cdscLen);
+      const cdscView = new DataView(cdscBox.buffer);
+      cdscView.setUint32(0, cdscLen);
+      cdscBox.set([0x63, 0x64, 0x73, 0x63], 4); // "cdsc"
+      if (irefVer === 0) {
+        cdscView.setUint16(8, targetXmpItemId);
+        cdscView.setUint16(10, 1);
+        cdscView.setUint16(12, primaryItemId);
+      } else {
+        cdscView.setUint32(8, targetXmpItemId);
+        cdscView.setUint16(12, 1);
+        cdscView.setUint32(14, primaryItemId);
+      }
+
+      if (hasIref) {
+        const iref = children["iref"];
+        finalIref = new Uint8Array(iref.sz + cdscBox.length);
+        finalIref.set(photoBytes.subarray(iref.pos, iref.pos + iref.sz), 0);
+        const irefView = new DataView(finalIref.buffer);
+        irefView.setUint32(0, finalIref.length);
+        finalIref.set(cdscBox, iref.sz);
+      } else {
+        finalIref = new Uint8Array(12 + cdscBox.length);
+        const irefView = new DataView(finalIref.buffer);
+        irefView.setUint32(0, finalIref.length);
+        finalIref.set([0x69, 0x72, 0x65, 0x66], 4); // "iref"
+        finalIref[8] = irefVer;
+        finalIref.set(cdscBox, 12);
+      }
+    }
+
+    // 7. Compute exact new iloc byte length and metaGrowth before rebuilding offsets
+    const ilocHeaderLen = (ilocVer < 2 ? 16 : 18);
+    const perItemFixed = (ilocVer < 2 ? 2 : 4) + ((ilocVer === 1 || ilocVer === 2) ? 2 : 0) + 2 + baseOffsetSize + 2;
+    const perExtentLen = (((ilocVer === 1 || ilocVer === 2) && indexSize > 0) ? indexSize : 0) + offsetSize + lengthSize;
+
+    let exactNewIlocLen = ilocHeaderLen;
+    for (const it of ilocItems) {
+      const extCnt = (reuseExistingItem && it.iid === targetXmpItemId) ? 1 : it.extents.length;
+      exactNewIlocLen += perItemFixed + extCnt * perExtentLen;
+    }
+    if (!reuseExistingItem) {
+      exactNewIlocLen += perItemFixed + perExtentLen;
+    }
+
+    const iinfDelta = newIinf.length - iinf.sz;
+    const irefDelta = hasIref ? (finalIref.length - children["iref"].sz) : finalIref.length;
+    const ilocDelta = exactNewIlocLen - iloc.sz;
+    const metaGrowth = iinfDelta + irefDelta + ilocDelta;
 
     // Prepare new mdat header
     let newMdatHdr;
@@ -1231,24 +1621,64 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     const mdatHdrGrowth = newMdatHdr.length - mdat.hlen;
     const totalShift = metaGrowth + mdatHdrGrowth + xmpBytes.length;
+    const newXmpOffset = (mdat.pos + metaGrowth) + newMdatHdr.length;
 
     // 8. Rebuild iloc
-    const ilocHeaderLen = (ilocVer < 2 ? 16 : 18);
-    const estIlocLen = iloc.sz + newIlocEntryLen;
-    const newIlocBuf = new Uint8Array(estIlocLen + 100);
+    const newIlocBuf = new Uint8Array(exactNewIlocLen);
     const newIlocView = new DataView(newIlocBuf.buffer);
+    const finalItemCount = reuseExistingItem ? itemCount : (itemCount + 1);
 
     newIlocBuf.set(photoBytes.subarray(iloc.pos, iloc.pos + 12), 0);
     newIlocBuf[12] = offLenByte;
     newIlocBuf[13] = baseIdxByte;
     if (ilocVer < 2) {
-      newIlocView.setUint16(14, itemCount + 1);
+      newIlocView.setUint16(14, finalItemCount);
     } else {
-      newIlocView.setUint32(14, itemCount + 1);
+      newIlocView.setUint32(14, finalItemCount);
     }
+
+    const writeIlocSingleExtentItem = (offsetPtr, itemId, itemOffset, itemLen) => {
+      let ptr = offsetPtr;
+      if (ilocVer < 2) {
+        newIlocView.setUint16(ptr, itemId); ptr += 2;
+      } else {
+        newIlocView.setUint32(ptr, itemId); ptr += 4;
+      }
+      if (ilocVer === 1 || ilocVer === 2) {
+        newIlocView.setUint16(ptr, 0); ptr += 2; // cm = 0 (file offset)
+      }
+      newIlocView.setUint16(ptr, 0); ptr += 2; // dref_idx = 0
+      if (baseOffsetSize > 0) {
+        ptr += baseOffsetSize; // base_offset = 0 (zero-initialized)
+      }
+      newIlocView.setUint16(ptr, 1); ptr += 2; // extent_count = 1
+      if ((ilocVer === 1 || ilocVer === 2) && indexSize > 0) {
+        ptr += indexSize; // extent_index = 0
+      }
+      if (offsetSize === 4) {
+        newIlocView.setUint32(ptr, itemOffset); ptr += 4;
+      } else if (offsetSize === 8) {
+        newIlocView.setUint32(ptr, Math.floor(itemOffset / 4294967296));
+        newIlocView.setUint32(ptr + 4, itemOffset >>> 0);
+        ptr += 8;
+      }
+      if (lengthSize === 4) {
+        newIlocView.setUint32(ptr, itemLen); ptr += 4;
+      } else if (lengthSize === 8) {
+        newIlocView.setUint32(ptr, Math.floor(itemLen / 4294967296));
+        newIlocView.setUint32(ptr + 4, itemLen >>> 0);
+        ptr += 8;
+      }
+      return ptr;
+    };
 
     let wp = ilocHeaderLen;
     for (const it of ilocItems) {
+      if (reuseExistingItem && it.iid === targetXmpItemId) {
+        wp = writeIlocSingleExtentItem(wp, targetXmpItemId, newXmpOffset, xmpBytes.length);
+        continue;
+      }
+
       if (ilocVer < 2) {
         newIlocView.setUint16(wp, it.iid); wp += 2;
       } else {
@@ -1258,109 +1688,51 @@ document.addEventListener('DOMContentLoaded', async () => {
         newIlocView.setUint16(wp, it.cm); wp += 2;
       }
       newIlocView.setUint16(wp, it.drefIdx); wp += 2;
+
+      // For cm == 0 with baseOffset > 0 and multiple extents, shift baseOffset once instead of shifting every extent!
+      const shiftViaBase = (it.cm === 0 && baseOffsetSize >= 4 && it.baseOffset > 0);
+      const newBase = shiftViaBase ? (it.baseOffset + totalShift) : it.baseOffset;
       if (baseOffsetSize === 4) {
-        newIlocView.setUint32(wp, it.baseOffset); wp += 4;
+        newIlocView.setUint32(wp, newBase); wp += 4;
       } else if (baseOffsetSize === 8) {
-        const hi = Math.floor(it.baseOffset / 4294967296);
-        const lo = it.baseOffset >>> 0;
-        newIlocView.setUint32(wp, hi);
-        newIlocView.setUint32(wp + 4, lo);
+        newIlocView.setUint32(wp, Math.floor(newBase / 4294967296));
+        newIlocView.setUint32(wp + 4, newBase >>> 0);
         wp += 8;
+      } else if (baseOffsetSize > 0) {
+        wp += baseOffsetSize;
       }
+
       newIlocView.setUint16(wp, it.extents.length); wp += 2;
       for (const ext of it.extents) {
+        if ((ilocVer === 1 || ilocVer === 2) && indexSize > 0) {
+          if (ext.extIndexBytes) newIlocBuf.set(ext.extIndexBytes, wp);
+          wp += indexSize;
+        }
         // construction_method == 1 means offset is within idat (in meta), not mdat
-        const newOff = (it.cm === 1) ? ext.extOffset : (ext.extOffset + totalShift);
+        const newOff = (it.cm === 1 || shiftViaBase) ? ext.extOffset : (ext.extOffset + totalShift);
         if (offsetSize === 4) {
           newIlocView.setUint32(wp, newOff); wp += 4;
         } else if (offsetSize === 8) {
-          const hi = Math.floor(newOff / 4294967296);
-          const lo = newOff >>> 0;
-          newIlocView.setUint32(wp, hi);
-          newIlocView.setUint32(wp + 4, lo);
+          newIlocView.setUint32(wp, Math.floor(newOff / 4294967296));
+          newIlocView.setUint32(wp + 4, newOff >>> 0);
           wp += 8;
         }
         if (lengthSize === 4) {
           newIlocView.setUint32(wp, ext.extLen); wp += 4;
         } else if (lengthSize === 8) {
-          const hi = Math.floor(ext.extLen / 4294967296);
-          const lo = ext.extLen >>> 0;
-          newIlocView.setUint32(wp, hi);
-          newIlocView.setUint32(wp + 4, lo);
+          newIlocView.setUint32(wp, Math.floor(ext.extLen / 4294967296));
+          newIlocView.setUint32(wp + 4, ext.extLen >>> 0);
           wp += 8;
         }
       }
     }
 
-    // Add XMP item in iloc
-    const newXmpOffset = (mdat.pos + metaGrowth) + newMdatHdr.length;
-    if (ilocVer < 2) {
-      newIlocView.setUint16(wp, newItemId); wp += 2;
-    } else {
-      newIlocView.setUint32(wp, newItemId); wp += 4;
-    }
-    if (ilocVer === 1 || ilocVer === 2) {
-      newIlocView.setUint16(wp, 0); wp += 2;
-    }
-    newIlocView.setUint16(wp, 0); wp += 2; // dref_idx
-    if (baseOffsetSize > 0) {
-      wp += baseOffsetSize; // base_offset 0
-    }
-    newIlocView.setUint16(wp, 1); wp += 2; // extent_count 1
-    if (offsetSize === 4) {
-      newIlocView.setUint32(wp, newXmpOffset); wp += 4;
-    } else if (offsetSize === 8) {
-      const hi = Math.floor(newXmpOffset / 4294967296);
-      const lo = newXmpOffset >>> 0;
-      newIlocView.setUint32(wp, hi);
-      newIlocView.setUint32(wp + 4, lo);
-      wp += 8;
-    }
-    if (lengthSize === 4) {
-      newIlocView.setUint32(wp, xmpBytes.length); wp += 4;
-    } else if (lengthSize === 8) {
-      const hi = Math.floor(xmpBytes.length / 4294967296);
-      const lo = xmpBytes.length >>> 0;
-      newIlocView.setUint32(wp, hi);
-      newIlocView.setUint32(wp + 4, lo);
-      wp += 8;
+    if (!reuseExistingItem) {
+      wp = writeIlocSingleExtentItem(wp, targetXmpItemId, newXmpOffset, xmpBytes.length);
     }
 
-    newIlocView.setUint32(0, wp); // set actual iloc size
+    newIlocView.setUint32(0, wp);
     const finalIloc = newIlocBuf.subarray(0, wp);
-
-    // 9. Rebuild iinf
-    const iinf = children["iinf"];
-    const iinfVer = photoBytes[iinf.pos + 8];
-    const newIinf = new Uint8Array(iinf.sz + infeBox.length);
-    newIinf.set(photoBytes.subarray(iinf.pos, iinf.pos + iinf.sz), 0);
-    const newIinfView = new DataView(newIinf.buffer);
-    newIinfView.setUint32(0, newIinf.length);
-    if (iinfVer === 0) {
-      const oc = view.getUint16(iinf.pos + 12);
-      newIinfView.setUint16(12, oc + 1);
-    } else {
-      const oc = view.getUint32(iinf.pos + 12);
-      newIinfView.setUint32(12, oc + 1);
-    }
-    newIinf.set(infeBox, iinf.sz);
-
-    // 10. Rebuild iref
-    let finalIref;
-    if (hasIref) {
-      const iref = children["iref"];
-      finalIref = new Uint8Array(iref.sz + cdscBox.length);
-      finalIref.set(photoBytes.subarray(iref.pos, iref.pos + iref.sz), 0);
-      const irefView = new DataView(finalIref.buffer);
-      irefView.setUint32(0, finalIref.length);
-      finalIref.set(cdscBox, iref.sz);
-    } else {
-      finalIref = new Uint8Array(12 + cdscBox.length);
-      const irefView = new DataView(finalIref.buffer);
-      irefView.setUint32(0, finalIref.length);
-      finalIref.set([0x69, 0x72, 0x65, 0x66], 4); // "iref"
-      finalIref.set(cdscBox, 12);
-    }
 
     // 11. Assemble new meta
     const metaChildParts = [];
@@ -1371,7 +1743,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       else if (name === "iloc") metaChildParts.push(finalIloc);
       else metaChildParts.push(photoBytes.subarray(ch.pos, ch.pos + ch.sz));
     }
-    if (!hasIref) {
+    if (!hasIref && !reuseExistingItem) {
       metaChildParts.push(finalIref);
     }
 
@@ -1389,7 +1761,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       mp += part.length;
     }
 
-    // 12. Assemble zero-copy composite Blob (only small headers in RAM; image mdat & video stay disk-backed)
+    // 12. Assemble zero-copy composite Blob with ISOBMFF top-level "mpvd" box wrapping the video stream
     const prefixPart = photoBlob ? photoBlob.slice(0, meta.pos) : photoBytes.slice(0, meta.pos);
     const mdatPayloadPart = photoBlob
       ? photoBlob.slice(mdat.pos + mdat.hlen, mdat.pos + mdat.sz)
@@ -1401,6 +1773,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       newMdatHdr,
       xmpBytes,
       mdatPayloadPart,
+      mpvdHdr,
       vBlob
     ], { type: 'image/heic' });
   }
@@ -1616,22 +1989,24 @@ document.addEventListener('DOMContentLoaded', async () => {
         let displayPhotoBlob;
         let targetExt;
 
+        const videoMime = getVideoMimeType(pair.video);
+
         if (pair.format === 'heic' && convertHeic) {
           progressDetails.textContent = `Converting HEIC to 100% JPG & Muxing Live Photo ${i + 1} of ${totalPairs}: ${pair.photo.name}...`;
           const photoBuf = new Uint8Array(await pair.photo.arrayBuffer());
           const { jpegBlob } = await convertHeicToJpegWithExif(pair.photo, photoBuf);
-          muxedBlob = muxJpeg(jpegBlob, pair.video, 750000, pair.isStarred);
+          muxedBlob = await muxJpeg(jpegBlob, pair.video, 750000, pair.isStarred, videoMime);
           displayPhotoBlob = jpegBlob;
           targetExt = 'MP.JPG';
         } else if (pair.format === 'heic') {
           progressDetails.textContent = `Muxing Live Photo ${i + 1} of ${totalPairs}: ${pair.photo.name}...`;
           const photoBuf = new Uint8Array(await pair.photo.arrayBuffer());
-          muxedBlob = muxHeic(photoBuf, pair.video, 750000, pair.isStarred, pair.photo);
+          muxedBlob = muxHeic(photoBuf, pair.video, 750000, pair.isStarred, pair.photo, videoMime);
           displayPhotoBlob = pair.photo;
           targetExt = 'MP.HEIC';
         } else {
           progressDetails.textContent = `Muxing Live Photo ${i + 1} of ${totalPairs}: ${pair.photo.name}...`;
-          muxedBlob = muxJpeg(pair.photo, pair.video, 750000, pair.isStarred);
+          muxedBlob = await muxJpeg(pair.photo, pair.video, 750000, pair.isStarred, videoMime);
           displayPhotoBlob = pair.photo;
           targetExt = 'MP.JPG';
         }

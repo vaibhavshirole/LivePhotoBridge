@@ -135,6 +135,9 @@ std::string PhotoMuxer::normalizeStarredStem(const std::string& rawEntry) {
         }
     }
 
+    // Strip iOS Photos duplicate suffix like " Copy" or " Copy 2"
+    s = std::regex_replace(s, std::regex("\\s+copy(?:\\s+\\d+)?$", std::regex::icase), "");
+
     s = trim(s);
     std::transform(s.begin(), s.end(), s.begin(), ::toupper);
     return s;
@@ -375,12 +378,45 @@ std::vector<FileItem> PhotoMuxer::scanDirectory(const std::string& dirPath, bool
     return results;
 }
 
-bool PhotoMuxer::appendBinaryFile(const std::string& targetPath, const std::string& sourceToAppend) {
-    std::ifstream src(sourceToAppend, std::ios::binary);
+bool PhotoMuxer::appendBinaryFile(const std::string& targetPath, const std::string& sourceToAppend, bool wrapInMpvdBox) {
+    std::ifstream src(sourceToAppend, std::ios::binary | std::ios::ate);
     if (!src.is_open()) return false;
+
+    uint64_t videoSize = static_cast<uint64_t>(src.tellg());
+    src.seekg(0, std::ios::beg);
 
     std::ofstream dst(targetPath, std::ios::binary | std::ios::app);
     if (!dst.is_open()) return false;
+
+    if (wrapInMpvdBox) {
+        // ISOBMFF top-level MotionPhotoVideoData ('mpvd') box header required for HEIC/AVIF Motion Photos
+        if (videoSize + 8 <= 0xFFFFFFFFULL) {
+            uint32_t boxSize = static_cast<uint32_t>(videoSize + 8);
+            uint8_t hdr[8] = {
+                static_cast<uint8_t>((boxSize >> 24) & 0xFF),
+                static_cast<uint8_t>((boxSize >> 16) & 0xFF),
+                static_cast<uint8_t>((boxSize >> 8) & 0xFF),
+                static_cast<uint8_t>(boxSize & 0xFF),
+                'm', 'p', 'v', 'd'
+            };
+            dst.write(reinterpret_cast<const char*>(hdr), 8);
+        } else {
+            uint64_t boxSize = videoSize + 16;
+            uint8_t hdr[16] = {
+                0, 0, 0, 1,
+                'm', 'p', 'v', 'd',
+                static_cast<uint8_t>((boxSize >> 56) & 0xFF),
+                static_cast<uint8_t>((boxSize >> 48) & 0xFF),
+                static_cast<uint8_t>((boxSize >> 40) & 0xFF),
+                static_cast<uint8_t>((boxSize >> 32) & 0xFF),
+                static_cast<uint8_t>((boxSize >> 24) & 0xFF),
+                static_cast<uint8_t>((boxSize >> 16) & 0xFF),
+                static_cast<uint8_t>((boxSize >> 8) & 0xFF),
+                static_cast<uint8_t>(boxSize & 0xFF)
+            };
+            dst.write(reinterpret_cast<const char*>(hdr), 16);
+        }
+    }
 
     constexpr size_t BUFFER_SIZE = 64 * 1024; // 64 KB buffer
     std::vector<char> buffer(BUFFER_SIZE);
@@ -633,8 +669,8 @@ bool PhotoMuxer::muxPair(const LivePhotoPair& pair,
         // We still proceed with append if requested, or return false
     }
 
-    // Step 3: Append raw video bytes SECOND
-    if (!appendBinaryFile(targetMotionPhoto.string(), pair.video.path)) {
+    // Step 3: Append raw video bytes SECOND (wrapped in 'mpvd' box for HEIC containers)
+    if (!appendBinaryFile(targetMotionPhoto.string(), pair.video.path, isHeic)) {
         emitLog("Error appending video bytes to " + targetMotionPhoto.filename().string());
         return false;
     }
